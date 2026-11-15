@@ -1,34 +1,51 @@
 //! A `Down` over a stroke that moved the surface far: raised it into a ridge several brush radii
 //! high, or dug it as deep.
 //!
-//! The surface such a stroke leaves lies far from the surface as stored: the bound on where a
-//! tile can lie says which way it went and how far its falloff takes it.
+//! The surface such a stroke leaves lies far from the surface as stored, so what a `Down` over
+//! it reads (where its ray hits, the radius it freezes there, the tiles about that hit) can't be
+//! told from the stored surface: the hover is routed on the futures as the `Down` is, the bound
+//! on where a tile can lie says which way it went and how far its falloff takes it, and a `Down`
+//! with no hover asks for its ray's futures before it reads about a hit.
 
 use super::*;
+use crate::sculpting::ahead::{Listing, grid_hit};
 use crate::sculpting::over::{DIAGONALS, Region};
 
 /// How many times the earlier stroke of these tests runs to and fro: its dabs pile up on the same
 /// tiles.
 const PASSES: u32 = 6;
 
-/// The earlier stroke's strength, as a factor of the default, raising: with [`PASSES`] passes of
-/// a 40 pixel brush, a ridge several radii of the later stroke's brush high.
-const RAISED: f32 = 6.0;
+/// The earlier stroke's strength, as a factor of the default, raising.
+///
+/// With [`PASSES`] passes of a 40 pixel brush, a ridge some ten radii of the later stroke's
+/// brush high: four tenths of the sphere's radius, well short of the camera, which a stroke many
+/// times as strong would raise the surface past.
+const RAISED: f32 = 0.5;
 
 /// The same, digging.
-const DUG: f32 = -6.0;
+const DUG: f32 = -0.5;
 
 /// Where the later stroke's pen comes down, on the earlier stroke's middle, and its first drag.
 const PEN: ((f64, f64), (f64, f64)) = ((160.0, 105.0), (163.0, 105.5));
 
 /// A stroke of `earlier`'s samples, drawn with a 40 pixel brush `factor` times as strong as the
-/// default, its pen lifted, none of it landed, on a face of 4 × 4 tiles.
+/// default, its pen lifted, none of it landed, on a face of 4 × 4 tiles ([`piled_at`]).
+fn piled(epoch: Instant, factor: f32, earlier: &[PenSample]) -> Chain {
+    piled_at(BACKLOG_LEVEL, epoch, factor, earlier)
+}
+
+/// The level whose faces are 8 × 8 tiles: the earlier stroke changes over a hundred of them, of
+/// which a later stroke with a small brush reads a dozen.
+const FINE_LEVEL: u8 = 9;
+
+/// A stroke of `earlier`'s samples, drawn with a 40 pixel brush `factor` times as strong as the
+/// default, its pen lifted, none of it landed, on tiles of `level`.
 ///
 /// What a later stroke reads of it is kept up, no future is made ahead, and the brush is set to
 /// the later stroke's: [`ORDINARY_RADIUS`] pixels, the default strength.
-fn piled(epoch: Instant, factor: f32, earlier: &[PenSample]) -> Chain {
-    let level = Level::new(BACKLOG_LEVEL).expect("a level");
-    let config = StoreConfig::new(256 << 20, 1).with_display(level);
+fn piled_at(level: u8, epoch: Instant, factor: f32, earlier: &[PenSample]) -> Chain {
+    let level = Level::new(level).expect("a level");
+    let config = StoreConfig::new(512 << 20, 1).with_display(level);
     let mut run = Chain::new(epoch, Some(config));
     let strong = |brush: &mut Sculpting, times: f32| {
         brush.strength_factor = times;
@@ -63,6 +80,340 @@ fn later() -> Vec<PenSample> {
     let up = sample(Phase::Up, (at.0 + 30.0, at.1 + 5.0), 0.0);
     let all = samples.into_iter().chain(on).chain(std::iter::once(up));
     taken_up_to_now(all.collect())
+}
+
+/// How far the newest stroke's first dab lies from where the pen's ray through `at` hits the
+/// surface as stored, in that dab's radii: how far the strokes before it move the surface there.
+fn moved_in_radii(run: &mut Chain, at: (f64, f64)) -> f64 {
+    let projector = ViewProjector::new(&run.camera.view(size()).expect("a view"));
+    let screen = ScreenPoint::new(at.0, at.1).expect("a pixel");
+    let ray = projector.ray(screen).expect("a ray");
+    let mut surface = StoreSurface::new(run.project.store(), run.picker.index_mut());
+    let stored = surface.raycast(&ray).expect("on the stored surface");
+    surface.finish().expect("read");
+    let newest = run.brush.strokes.last().expect("a stroke");
+    let dab = newest.dabs.front().expect("its first dab");
+    let [x, y, z] = dab.position;
+    let center = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+    let apart = center - stored.position;
+    apart.dot(apart).sqrt() / f64::from(dab.radius)
+}
+
+/// Asserts that a `Down` at [`PEN`] after a hover there makes no future.
+///
+/// Over a stroke `factor` times the default's strength still to land whole: neither its routing
+/// nor the step of its first drag makes one, every one it reads having been made as the pen
+/// hovered; and the surface it began on lies far from the stored one.
+fn assert_a_hover_leaves_nothing_to_make(factor: f32) {
+    let mut run = piled(Instant::now(), factor, &piling());
+    let (at, then) = PEN;
+    run.hover(at);
+    assert_eq!(run.brush.ahead.listing, Listing::About, "listed whole");
+    assert!(run.brush.ahead.todo.is_empty(), "and made");
+    let ahead = run.brush.ahead.tiles.len();
+    assert!(ahead > 0, "futures are made as the pen hovers");
+    run.assert_nothing_reserved();
+    take_made();
+    let down = sample(Phase::Down, at, 0.8);
+    assert_eq!(run.route(&down), Route::Brush, "on the surface it leaves");
+    assert!(run.routed_over(), "begun over the earlier stroke");
+    assert_eq!(
+        take_made(),
+        0,
+        "its routing makes no future ({ahead} ahead)"
+    );
+    let first = run.frame(&[down, sample(Phase::Drag, then, 0.8)]);
+    assert!(first.dabs_shown > 0, "its first dab is shown: {first:?}");
+    assert_eq!(run.ops().len(), 2, "over the earlier stroke");
+    assert_eq!(
+        take_made(),
+        0,
+        "its first drag makes no future ({ahead} ahead, {} installed)",
+        run.installed().len()
+    );
+    let moved = moved_in_radii(&mut run, at);
+    assert!(
+        moved > 2.0,
+        "the surface it began on lies far from the stored one: {moved:.2} radii"
+    );
+    run.brush.abandon();
+    run.close();
+}
+
+#[test]
+fn a_down_after_a_hover_over_a_raised_stroke_makes_no_future() {
+    assert_a_hover_leaves_nothing_to_make(RAISED);
+}
+
+#[test]
+fn a_down_after_a_hover_over_a_dug_stroke_makes_no_future() {
+    assert_a_hover_leaves_nothing_to_make(DUG);
+}
+
+#[test]
+fn the_futures_listed_under_a_hover_hold_what_a_down_there_reads() {
+    // Over hits (on the ridge, down its side, at its foot, off it) and radii, the `Down` a
+    // little beside the hover, as far as the list stands for: its routing, which begins the
+    // stroke and installs its first drag's reach, makes no future.
+    for factor in [RAISED, DUG] {
+        let mut run = piled(Instant::now(), factor, &piling());
+        let hovers = [
+            (160.0, 105.0),
+            (142.0, 102.0),
+            (176.0, 107.5),
+            (160.0, 112.0),
+            (158.0, 96.0),
+            (160.0, 125.0),
+        ];
+        let mut over_the_stroke = 0;
+        for radius in [4.0_f32, ORDINARY_RADIUS, 14.0, 40.0] {
+            run.brush.set_radius(radius);
+            for at in hovers {
+                run.hover(at);
+                assert_eq!(run.brush.ahead.listing, Listing::About, "listed whole");
+                let ahead = run.brush.ahead.tiles.len();
+                run.assert_nothing_reserved();
+                let beside = f64::from(radius) * 0.2;
+                for (dx, dy) in [(0.0, 0.0), (beside, 0.0), (-beside * 0.7, beside * 0.7)] {
+                    let down = sample(Phase::Down, (at.0 + dx, at.1 + dy), 0.8);
+                    take_made();
+                    let routed = run.route(&down);
+                    let made = take_made();
+                    let installed = match &run.brush.routed {
+                        Some(Routed::Over(over)) => over.begun.installed.len(),
+                        _ => 0,
+                    };
+                    assert_eq!(
+                        made, 0,
+                        "strength {factor}, radius {radius}, hover {at:?}, down {dx:.1} {dy:.1} \
+                         beside it ({routed:?}): {made} futures made, {ahead} ahead, \
+                         {installed} installed"
+                    );
+                    over_the_stroke += usize::from(installed > 0);
+                    run.brush.unroute(&mut run.project);
+                }
+            }
+        }
+        assert!(
+            over_the_stroke > 20,
+            "Downs that read the stroke's futures: {over_the_stroke}"
+        );
+        run.brush.abandon();
+        run.close();
+    }
+}
+
+#[test]
+fn on_finer_tiles_a_down_after_a_hover_makes_no_future() {
+    // The stroke changes over a hundred tiles; a `Down` with a small brush reads a few tens of
+    // them, where the stroke left them. The hover makes those, and at most half as many again
+    // (what it can't tell is out of the way before its future is made): neither the `Down`'s
+    // routing nor its first drag makes one. The drag is a quarter of a radius on, as far as a
+    // hover's list allows a `Down` to stray.
+    let earlier = piling();
+    let hovers = [(160.0, 105.0), (145.0, 102.5), (178.0, 108.0)];
+    for factor in [RAISED, DUG] {
+        for at in hovers {
+            for radius in [4.0_f32, ORDINARY_RADIUS] {
+                let mut run = piled_at(FINE_LEVEL, Instant::now(), factor, &earlier);
+                run.brush.set_radius(radius);
+                let changed = run.brush.strokes.first().map_or(0, |piled| {
+                    let remaining = piled.remaining.as_ref();
+                    remaining.map_or(0, |remaining| remaining.reach.len())
+                });
+                assert!(changed > 100, "the stroke changes many tiles: {changed}");
+                take_made();
+                run.hover(at);
+                let ahead = take_made();
+                assert_eq!(ahead, run.brush.ahead.tiles.len(), "each made once");
+                assert!(ahead < changed, "not every tile it changes: {ahead}");
+                let on = f64::from(radius) * 0.25;
+                let then = (at.0 + on * 0.9, at.1 + on * 0.3);
+                let down = sample(Phase::Down, at, 0.8);
+                assert_eq!(run.route(&down), Route::Brush);
+                let routing = take_made();
+                let first = run.frame(&[down, sample(Phase::Drag, then, 0.8)]);
+                assert!(first.dabs_shown > 0, "its first dab is shown: {first:?}");
+                let (step, installed) = (take_made(), run.installed().len());
+                assert_eq!(
+                    (routing, step),
+                    (0, 0),
+                    "strength {factor}, radius {radius}, at {at:?}: futures made by its routing \
+                     and its first drag ({ahead} made ahead, {installed} installed, {changed} \
+                     changed)"
+                );
+                assert!(
+                    2 * ahead <= 3 * installed,
+                    "strength {factor}, radius {radius}, at {at:?}: {ahead} futures made ahead \
+                     for the {installed} it reads"
+                );
+                run.brush.abandon();
+                run.close();
+            }
+        }
+    }
+}
+
+/// How the later stroke's pen comes down in [`drawn_over`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coming {
+    /// Once the earlier stroke has landed: the oracle.
+    Waited,
+    /// At once, with no hover before: every future it reads is made by its `Down`.
+    Cold,
+    /// After a hover that made every future listed.
+    Hovered,
+    /// After a hover cut short, every other future it listed made and no more: the `Down` finds
+    /// some at hand and makes the rest.
+    HalfHovered,
+}
+
+/// The later stroke's dabs and every tile once both strokes have landed.
+///
+/// The later stroke is drawn over an earlier one of strength `factor` as `coming` says. With
+/// them, how many futures its `Down`'s routing and the step of its first drag made.
+fn drawn_over(
+    epoch: Instant,
+    factor: f32,
+    (earlier, later): (&[PenSample], &[PenSample]),
+    coming: Coming,
+) -> (Drawn, (usize, usize)) {
+    let mut run = piled(epoch, factor, earlier);
+    let (down, rest) = later.split_first().expect("a Down");
+    let (drag, rest) = rest.split_first().expect("a drag");
+    match coming {
+        Coming::Waited => run.land_all(),
+        Coming::Cold => {}
+        Coming::Hovered => {
+            run.hover(pixel_of(down));
+        }
+        Coming::HalfHovered => {
+            run.hover(pixel_of(down));
+            // As if the pen had come down before the rest was made: any of them may be
+            // missing, and the `Down` makes what it lacks.
+            let made: Vec<TileKey> = run.brush.ahead.tiles.keys().copied().collect();
+            let lost = made.iter().step_by(2);
+            for key in lost {
+                run.brush.ahead.tiles.remove(key);
+                run.brush.ahead.shapes.remove(key);
+            }
+            assert!(!run.brush.ahead.tiles.is_empty(), "some are at hand");
+        }
+    }
+    take_made();
+    assert_eq!(run.route(down), Route::Brush);
+    let routing = take_made();
+    run.frame(&[*down, *drag]);
+    let first = take_made();
+    let over = if coming == Coming::Waited { 1 } else { 2 };
+    assert_eq!(run.ops().len(), over, "{coming:?}: the strokes under way");
+    run.frame(rest);
+    let rows = run.rows();
+    run.land_all();
+    ((rows, run.close()), (routing, first))
+}
+
+#[test]
+fn a_stroke_over_a_raised_or_dug_stroke_places_the_dabs_of_waiting_however_its_pen_comes() {
+    for factor in [RAISED, DUG] {
+        let epoch = Instant::now();
+        let (earlier, later) = (piling(), later());
+        let both = (earlier.as_slice(), later.as_slice());
+        let ((waited_rows, waited_tiles), _) = drawn_over(epoch, factor, both, Coming::Waited);
+        let placed = waited_rows.last().map_or(0, Vec::len);
+        assert!(placed > 5, "the later stroke places dabs: {placed}");
+        for coming in [Coming::Cold, Coming::Hovered, Coming::HalfHovered] {
+            let ((rows, tiles), made) = drawn_over(epoch, factor, both, coming);
+            assert_eq!(
+                rows.last(),
+                waited_rows.last(),
+                "strength {factor}, {coming:?}: the later stroke's dabs, bit for bit"
+            );
+            assert!(
+                tiles == waited_tiles,
+                "strength {factor}, {coming:?}: the same tiles, bit for bit"
+            );
+            match coming {
+                Coming::Cold => {
+                    assert!(made.0 > 0, "cold, its routing makes its futures");
+                    assert_eq!(
+                        made.1, 0,
+                        "cold, its first drag's futures were made with its Down's"
+                    );
+                }
+                Coming::Hovered => assert_eq!(made, (0, 0), "hovered, none is made"),
+                Coming::HalfHovered => assert!(made.0 > 0, "half hovered, the rest is made"),
+                Coming::Waited => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cold_down_over_a_piled_stroke_makes_about_the_futures_it_reads() {
+    // What a `Down` reads is what one after a hover installs, each future's box known as it is
+    // listed. A cold one knows only where each tile can lie: it makes more, but not the pile.
+    for factor in [RAISED, DUG] {
+        let epoch = Instant::now();
+        let (earlier, later) = (piling(), later());
+        let (down, rest) = later.split_first().expect("a Down");
+        let drag = rest.first().expect("a drag");
+        let read_by = |hovered: bool| -> (usize, usize, usize) {
+            let mut run = piled(epoch, factor, &earlier);
+            if hovered {
+                run.hover(pixel_of(down));
+            }
+            take_made();
+            assert_eq!(run.route(down), Route::Brush);
+            run.frame(&[*down, *drag]);
+            let made = take_made();
+            let installed = run.installed().len();
+            let changed = run.brush.strokes.first().map_or(0, |piled| {
+                let remaining = piled.remaining.as_ref();
+                remaining.map_or(0, |remaining| remaining.reach.len())
+            });
+            run.brush.abandon();
+            run.close();
+            (made, installed, changed)
+        };
+        let (_, read, changed) = read_by(true);
+        let (made, installed, _) = read_by(false);
+        assert_eq!(made, installed, "cold, each future installed is made once");
+        assert!(read > 0, "a Down there reads futures");
+        assert!(
+            made <= 2 * read,
+            "strength {factor}: a cold Down made {made} futures where one after a hover \
+             installed {read}, of {changed} tiles the stroke changes"
+        );
+    }
+}
+
+#[test]
+fn a_hover_over_strokes_still_landing_reserves_no_op_and_leaves_the_store_as_it_was() {
+    let mut run = piled(Instant::now(), RAISED, &piling());
+    let before = positions(&mut run.project);
+    let (op, kept, rows) = {
+        let store = run.project.store();
+        (store.current_op(), store.pen_down_tiles(), run.rows())
+    };
+    for at in [(160.0, 105.0), (150.0, 103.0), (171.0, 110.0)] {
+        run.hover(at);
+        assert!(!run.brush.ahead.tiles.is_empty(), "futures are made there");
+        assert!(run.brush.routed.is_none(), "nothing routed");
+        run.assert_nothing_reserved();
+        let store = run.project.store();
+        assert_eq!(store.current_op(), op, "the earlier stroke's op is current");
+        assert_eq!(store.reading_op(), None, "no reserved op's shapes are read");
+        assert_eq!(store.pen_down_tiles(), kept, "no pen-down shape kept more");
+    }
+    assert_eq!(run.ops(), op.into_iter().collect::<Vec<_>>(), "one stroke");
+    assert_eq!(run.rows(), rows, "its dabs as they were");
+    assert!(
+        positions(&mut run.project) == before,
+        "every tile as it was, bit for bit"
+    );
+    run.brush.abandon();
+    run.close();
 }
 
 /// Asserts that the region each tile can lie in holds every position of its future, made now.
@@ -249,5 +600,56 @@ fn a_region_is_met_only_between_its_planes() {
     assert!(
         ray_meets_box(&through_the_corner, 1.0, corners.0, corners.1),
         "which the box alone would count"
+    );
+}
+
+#[test]
+fn a_ray_through_a_seam_of_two_grids_hits_one_of_them() {
+    // Two tiles of 3 × 3 vertices side by side, sharing the edge at x = 1, slanted so no
+    // coordinate is round: a ray through the shared edge, through a vertex of it and through an
+    // edge inside a tile hits a grid, as the surface's own raycast does.
+    let grid = |from: f32| -> Vec<Vec3> {
+        let rows = (0..3_u8).flat_map(|j| (0..3_u8).map(move |i| (f32::from(i), f32::from(j))));
+        let points = rows.map(|(i, j)| {
+            let (x, y) = (from + i * 0.5, j * 0.37);
+            Vec3::new(x, y, 0.3 * x - 0.21 * y)
+        });
+        points.collect()
+    };
+    let (left, right) = (grid(0.0), grid(1.0));
+    let down = |x: f64, y: f64| {
+        let origin = DVec3::new(x + 0.3, y - 0.2, 2.0);
+        let target = DVec3::new(x, y, 0.3 * x - 0.21 * y);
+        Ray::new(origin, target - origin).expect("a ray")
+    };
+    let hits = |ray: &Ray| [&left, &right].map(|tile| grid_hit(ray, tile, 3));
+    let on_the_seam = [
+        (1.0, 0.1),
+        (1.0, 0.37),
+        (1.0, 0.555),
+        (1.0, 0.0),
+        (1.0, 0.74),
+    ];
+    for (x, y) in on_the_seam {
+        let found = hits(&down(x, y));
+        let nearest = found.into_iter().flatten().reduce(f64::min);
+        let at = nearest.expect("a ray through the seam hits a tile");
+        assert!((at - 1.0).abs() < 1e-5, "at the point aimed at: {at}");
+    }
+    // An edge and a vertex inside the left tile: hit there, and not on the right one.
+    for (x, y) in [(0.5, 0.2), (0.5, 0.37), (0.25, 0.185)] {
+        let [on_left, on_right] = hits(&down(x, y));
+        assert!(
+            on_left.is_some_and(|at| (at - 1.0).abs() < 1e-5),
+            "{on_left:?}"
+        );
+        assert_eq!(on_right, None, "off the right tile");
+    }
+    // Off both, and a grid that isn't one.
+    assert_eq!(hits(&down(2.5, 0.2)), [None, None]);
+    assert_eq!(
+        grid_hit(&down(0.5, 0.2), &left, 4),
+        None,
+        "not a grid of that side"
     );
 }

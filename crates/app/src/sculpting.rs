@@ -313,6 +313,13 @@
 //!   and stands in the way of a stroke beginning alone; a future kept apart needs none of that, and
 //!   is right for as long as the stroke it was made up to is under way (see [`Ahead`] for why, and
 //!   when it goes).
+//! - **The hover is routed as its `Down` would be** ([`Sculpting::list_ahead`]): on the surface the
+//!   strokes leave, which a stroke that raised a ridge (or dug) puts brush radii from the surface
+//!   as stored. First the futures along the pen's ray are made; the ray is then cast on their
+//!   shapes, and the tiles within the stroke's reach of that hit are listed, with the radius the
+//!   `Down` would freeze there, the nearest first. The list is made again as the strokes land on
+//!   (what a tile's bound reaches moves with the tile as stored). Nothing of it touches the store's
+//!   state: it reads through the store's caches, as picking does.
 //! - **The seams noted ahead** ([`Sculpting::note_seams_ahead`]): once those futures are made, what
 //!   the first stitch of a stroke begun there looks up of the previews about their tiles (which
 //!   tiles lie around each, and where their vertices lie on the faces' grids:
