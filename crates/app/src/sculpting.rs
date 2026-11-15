@@ -94,7 +94,13 @@
 //! that. Only then does a batch's time come before a sample. The backlog isn't bounded: a pen
 //! placing dabs faster than they land outruns even these, but the batches grow with the backlog
 //! ([`backlog_batch`]) and write each tile once, so the landing gains on it as it grows.
-//! Each batch that lands makes the previews it moved again over what landed ([`Preview::land`]);
+//! A batch that lands is noted by the previews and taken in later
+//! ([`Preview::land_later_over`]): they go on showing the surface as it was before the batch,
+//! exactly, with every dab still to land and those just landed, so a batch costs its
+//! [`apply_dabs`], which the cost model sizes, and nothing that grows with the dabs still shown.
+//! The previews take the landings in before anything is made from the store's tiles (the
+//! landing stroke's own new dabs, a preview a renderer waits for) and as the stroke's last dab
+//! shown lands;
 //! once every dab has landed none is left and the surface is exact, which the record's
 //! `dabs_catching_up` counts down to. The saved result is that of applying the dabs at once, bit
 //! for bit. The previews are never saved, so a save lands what the brush holds first
@@ -417,15 +423,28 @@ pub(crate) const RADIUS_PIXELS: (f32, f32) = (1.0, 2000.0);
 /// notes).
 pub(crate) const LIMIT_TILES: usize = DabCost::CALIBRATED.limit_tiles(LATENCY_AIM);
 
-/// The time a catch-up batch is given once the pen has lifted or rests (see "Big brushes" in the
-/// module notes): about a 60 Hz frame's.
+/// The time a catch-up batch is given once the pen has lifted, with no pen in range (see "Big
+/// brushes" in the module notes): about a 60 Hz frame's.
 ///
 /// [`apply_dabs`] merges a batch's dabs per tile, so a batch of many costs far less than as many
 /// batches of one (32 dabs of 50,000 vertices: 16 ms against 38 ms, Task 5b's A/B), and with no
 /// pen sample to wait behind it, the catch-up takes batches this long: a step between frames, or
-/// after a frame's hand-off, runs to it rather than to its own short slice. A pen that touches
-/// again waits at most one batch.
+/// after a frame's hand-off, runs to it rather than to its own short slice. On the timed heavy
+/// stroke batches of 12 ms landed 2800 dabs a second, of 8 ms 1600, of 6 ms 250 to 1000.
 pub(crate) const CATCH_UP_BATCH: Duration = Duration::from_millis(12);
+
+/// [`CATCH_UP_BATCH`] while a pen is in range, hovering or down: a 120 Hz frame's.
+///
+/// A pen that touches waits at most that. A batch is all a landing costs (the
+/// previews take it in later, [`Sculpting::land_later`]), so a `prepare` that lands one holds
+/// the loop about this long.
+pub(crate) const CATCH_UP_BATCH_NEAR: Duration = Duration::from_millis(8);
+
+/// About what taking the landings owed in costs the previews, a dab still shown.
+///
+/// What [`Sculpting::settle_in_time`] goes by: 56 ms with 504 shown on the timed heavy stroke,
+/// where nearly every point is made again; less where the previews stand.
+const SETTLE_A_DAB_SHOWN: Duration = Duration::from_micros(110);
 
 /// How many dabs a catch-up holding `backlog` takes at once under a drawing pen.
 ///
@@ -976,6 +995,10 @@ enum Knob {
     FuturesFail,
     /// Every landing fails, as a store error would ([`Sculpting::drop_left`]).
     LandingFails,
+    /// Nothing fails, and the previews take every landing in as its batch lands
+    /// ([`Sculpting::land`]) rather than later ([`Sculpting::land_later`]): the oracle of the
+    /// tests that taking them in later shows the same.
+    LandsAtOnce,
 }
 
 /// What became of a call into the stroke engine on a stroke over strokes still landing
@@ -2180,6 +2203,7 @@ impl Sculpting {
                 continue;
             }
             let op = stroke.op.id();
+            let begun = matches!(stroke.op, StrokeOp::Begun(_));
             let before = preview.shown();
             let mut open = Open {
                 project: &mut *project,
@@ -2189,7 +2213,14 @@ impl Sculpting {
                 installing: &mut self.installing,
                 ahead: &self.ahead,
             };
-            let shown = preview.show_over(&mut open, op, &dabs, &wanted);
+            // The landing stroke's own dabs are shown over the store's tiles: the landings its
+            // previews haven't taken in are, first, looking at the tiles drawn now.
+            let settled = if begun && preview.owed() > 0 {
+                preview.settle_over(&mut open, &wanted).map(drop)
+            } else {
+                Ok(())
+            };
+            let shown = settled.and_then(|()| preview.show_over(&mut open, op, &dabs, &wanted));
             let count = preview.shown() - before;
             let Some(showing) = self.strokes.get_mut(at) else {
                 break;
@@ -2281,6 +2312,13 @@ impl Sculpting {
         } else {
             waited >= CATCH_UP_STARVED
         };
+        // A pen in range (hovering, or down) may touch at any time: the shorter batch.
+        let near = self.warm.wanted.is_some() || self.pen_on_stroke();
+        let batch_time = if near {
+            CATCH_UP_BATCH_NEAR
+        } else {
+            CATCH_UP_BATCH
+        };
         // The oldest stroke lands first: one stroke writes at a time, in op order.
         let Some(front) = self.strokes.first_mut() else {
             return;
@@ -2313,7 +2351,7 @@ impl Sculpting {
         });
         let room = match (catching_up, batch, forced) {
             (true, true, _) if waiting_stroke => room.max(WAITED_BATCH),
-            (true, true, _) => room.max(CATCH_UP_BATCH),
+            (true, true, _) => room.max(batch_time),
             (true, false, false) if frame_step => room.min(until_sample),
             // The pen rests: a sample's interval, less the margin.
             (true, false, false) if resting => interval.saturating_sub(SAMPLE_MARGIN),
@@ -2380,8 +2418,8 @@ impl Sculpting {
     /// rebuilt; a count the journal refuses drops the dabs left too.
     ///
     /// Returns how long [`apply_dabs`] took, what the cost model learns from ([`DabCost`] models
-    /// the finest work alone, not the landing's previews made again); `None` if there was no
-    /// stroke.
+    /// the finest work, which is what a batch costs: the previews take its landing in later,
+    /// [`Sculpting::land_later`]); `None` if there was no stroke.
     fn apply_front(
         &mut self,
         scene: &mut Scene<'_>,
@@ -2438,7 +2476,7 @@ impl Sculpting {
                 }
                 report.dabs_applied += stats.dabs;
                 report.tiles_edited += stats.tiles_edited;
-                self.land(scene, landing, false);
+                self.land_later(scene, landing);
                 if let Some(preview) = &mut self.preview
                     && !direct.is_empty()
                 {
@@ -2527,6 +2565,80 @@ impl Sculpting {
             && let Err(error) = preview.let_go(project.store(), ops)
         {
             self.fail("letting the dropped strokes' previews go", &error);
+        }
+    }
+
+    /// Notes the oldest `count` dabs shown landed, applied by a batch of the catch-up, and
+    /// leaves the previews showing them as they do ([`Preview::land_later_over`]): what a batch
+    /// costs is its [`apply_dabs`], which the cost model sizes, and nothing that grows with the
+    /// dabs still shown. The previews take the landing in themselves before anything is made
+    /// from the store's tiles, and as the stroke's last dab shown lands.
+    ///
+    /// Under a pen whose next frame takes the landing in, it is taken in here instead
+    /// ([`Sculpting::land`]), off the pen's path, as the catch-up's batch is: a pen still
+    /// drawing the stroke that lands (its next dabs are shown over the store's tiles), and one
+    /// drawing a later stroke some of whose display previews wait for their futures (those it
+    /// reaches next may be made over the store's tiles, as the oldest stroke's, meanwhile).
+    fn land_later(&mut self, scene: &mut Scene<'_>, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let pending = self.preview.as_ref().is_some_and(Preview::displays_pending);
+        let at_once = self.pen_on_stroke() && (self.strokes.len() == 1 || pending);
+        #[cfg(test)]
+        let at_once = at_once || self.knob == Knob::LandsAtOnce;
+        if at_once {
+            return self.land(scene, count, false);
+        }
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let drawn = scene.drawn;
+        let mut open = Open {
+            project: &mut *scene.project,
+            index: &mut *scene.index,
+            strokes: &mut self.strokes,
+            state: &self.state,
+            installing: &mut self.installing,
+            ahead: &self.ahead,
+        };
+        let wanted = |key: &TileKey| drawn.draws(key);
+        if let Err(error) = preview.land_later_over(&mut open, count, &wanted) {
+            self.fail("catching the shown dabs up", &error);
+        }
+    }
+
+    /// Has the previews take in the landings they owe ([`Preview::settle_over`]) if that fits
+    /// the time left before `deadline`, by what it costs a dab still shown
+    /// ([`SETTLE_A_DAB_SHOWN`]): off the pen's path, in the time a `prepare` has left, so what
+    /// is owed doesn't wait for a call that must take it in, and the landing stroke's previews
+    /// go as its dabs land. One that doesn't fit stays owed.
+    fn settle_in_time(&mut self, scene: &mut Scene<'_>, deadline: Instant) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if preview.owed() == 0 {
+            return;
+        }
+        let shown = u32::try_from(preview.shown() + preview.owed()).unwrap_or(u32::MAX);
+        let fits = Instant::now()
+            .checked_add(SETTLE_A_DAB_SHOWN.saturating_mul(shown))
+            .is_some_and(|done| done <= deadline);
+        if !fits {
+            return;
+        }
+        let drawn = scene.drawn;
+        let mut open = Open {
+            project: &mut *scene.project,
+            index: &mut *scene.index,
+            strokes: &mut self.strokes,
+            state: &self.state,
+            installing: &mut self.installing,
+            ahead: &self.ahead,
+        };
+        let wanted = |key: &TileKey| drawn.draws(key);
+        if let Err(error) = preview.settle_over(&mut open, &wanted) {
+            self.fail("catching the shown dabs up", &error);
         }
     }
 
@@ -3323,6 +3435,7 @@ impl Brush for Sculpting {
                 let budget = BrushBudget::slice(now, deadline.saturating_duration_since(now));
                 let mut report = BrushReport::default();
                 self.apply(&mut scene, &mut report, Some(&budget));
+                self.settle_in_time(&mut scene, deadline);
                 self.note_kept(scene.project.store());
                 progress = report.dabs_applied > 0;
                 self.unframed |= progress;
