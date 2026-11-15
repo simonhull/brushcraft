@@ -180,9 +180,17 @@
 //!   the store's workers ([`sculpt::Futures::futures_of`]), about the dearest tile's time for them
 //!   all. **Fewer are asked for:** a tile's box grows only the way its dabs move it, each along its
 //!   normal and one way ([`over::Moves::grown`], [`sculpt::dab_span`]), not by their strengths
-//!   every way; and a tile whose future is at hand is tested in its future's own box. And they are
-//!   **made ahead**, while the pen hovers and ahead of a drawing pen ("Warming under a hovering
-//!   pen" below), so a `Down` where the pen hovered installs them and makes none.
+//!   every way; it is cut down to the path the tile can take, between planes across the diagonals
+//!   too ([`over::Region`]: a ridge raised along a diagonal would otherwise put its tiles anywhere
+//!   in a box as wide as it is high), and each dab counts on a tile by what its falloff leaves it
+//!   there ([`over::Reach::count_within`]: the tiles at a pile's rim don't go to its height); a
+//!   tile whose future is at hand is tested in its future's own box, and one installed in its
+//!   shape's ([`over::needed_past`]). **In few rounds** ([`over::on_futures_reaching`]): a `Down`
+//!   asks for the futures along its ray first (what it reads about a hit on the surface as stored
+//!   it may never read: the stroke may have moved the surface far), then for everything it reads
+//!   about the hit and what its first drag will, together. And they are **made ahead**, while the
+//!   pen hovers and ahead of a drawing pen ("Warming under a hovering pen" below), so a `Down`
+//!   where the pen hovered installs them and makes none.
 //! - **Shown at once:** its dabs are shown after the earlier strokes' in the one [`Preview`], whose
 //!   dabs land in that same order, never before every dab of theirs is ([`Preview::show_over`]).
 //!   Each tile shows the newest stroke whose dabs move it: a later stroke's previews are made over
@@ -192,13 +200,14 @@
 //!   in the rings there ([`over::needed`]), and for a display preview every tile the earlier
 //!   strokes change under it and around those ([`over::display_reads`]), at most
 //!   [`over::FUTURES_TIME`] of them a call, the rest in the calls after (one budget for a step, or
-//!   a `prepare`). A dab whose own finest futures can't be had stays unshown until they can be, or
-//!   its op begins, and nothing else holds it back: where its previews meet an earlier stroke's,
-//!   both draw its bits (the previews' "Seams"). A display preview whose futures aren't in yet
-//!   stays the earlier stroke's, the new dabs pending in its bound, and is made the later stroke's
-//!   off the pen's path ([`Brush::prepare`], [`Preview::take_over_displays`]). The previews end
-//!   with the last stroke; a later stroke dropped unlanded has its display previews let go
-//!   ([`Sculpting::let_go`]).
+//!   a `prepare`). A step, on the pen's path, makes none of those only a display preview reads: it
+//!   installs the ones made ahead, and the rest are a `prepare`'s. A dab whose own finest futures
+//!   can't be had stays unshown until they can be, or its op begins, and nothing else holds it
+//!   back: where its previews meet an earlier stroke's, both draw its bits (the previews' "Seams").
+//!   A display preview whose futures aren't in yet stays the earlier stroke's, the new dabs pending
+//!   in its bound, and is made the later stroke's off the pen's path ([`Brush::prepare`],
+//!   [`Preview::take_over_displays`]). The previews end with the last stroke; a later stroke
+//!   dropped unlanded has its display previews let go ([`Sculpting::let_go`]).
 //! - **Landing in order:** the catch-up lands the oldest stroke only. As it ends, the next's op
 //!   begins ([`Project::begin_reserved_stroke`]), its futures its own pen-down shapes now, and its
 //!   first landing waits for its pen-down cut as any stroke's ([`Project::may_land`]). A close, a
@@ -293,12 +302,11 @@
 //! latency"), in the same `prepare`s, while the catch-up goes on:
 //!
 //! - **Made, not installed** ([`Ahead`], [`Sculpting::list_to_warm`]): the futures of the tiles a
-//!   `Down` at the hover would read (along the pen's ray, then about its hit: the hit's normals,
-//!   the brush's radius, the stroke's reach; [`Sculpting::list_ahead`]) are made on the store's
-//!   workers, a tile each ([`TileStore::workers`]), and kept beside the strokes, each with its box.
-//!   The catch-up comes first: they are made in the time it leaves a call, a call's futures time at
-//!   most ([`over::FUTURES_TIME`]), and where it leaves none for long ([`AHEAD_STARVED`]) a batch
-//!   is made in a call of its own, so no call is held by both. A hover that moves keeps the futures
+//!   `Down` at the hover would read are made on the store's workers, a tile each
+//!   ([`TileStore::workers`]), and kept beside the strokes, each with its box. The catch-up comes
+//!   first: they are made in the time it leaves a call, a call's futures time at most
+//!   ([`over::FUTURES_TIME`]), and where it leaves none for long ([`AHEAD_STARVED`]) a batch is
+//!   made in a call of its own, so no call is held by both. A hover that moves keeps the futures
 //!   still near and lists only what is new, once it has moved a quarter of a radius
 //!   ([`ahead::RELIST_RADII`]); one moving fast ([`HOVER_FAST`]) makes none. Nothing is reserved
 //!   for a pen that only hovers: an op reserved must be given back on every path, opens a journal,
@@ -314,10 +322,11 @@
 //!   made; and a tile whose future is at hand is asked for only if the read reaches the box it has
 //!   as stored or its future's own ([`over::needed`]), so the `Down` installs the few it reads, not
 //!   every tile the strokes' dabs might have moved under it. What it lacks (the pen came down
-//!   elsewhere, or sooner than the warming ended) it makes then, together on the workers.
+//!   elsewhere, or sooner than the warming ended) it makes then, together on the workers, those at
+//!   hand going in first: with them in, it often lacks none.
 //! - **Ahead of a drawing pen** over strokes still landing, the futures its next samples read are
 //!   installed between its frames ([`Sculpting::install_ahead`]): its op is reserved, so they go
-//!   straight in.
+//!   straight in, in time of their own, whatever the previews' futures took of the call's.
 //! - **What is left on the pen's path** once warmed: installing each future (its shape's box, then
 //!   its positions, normals and raycast blocks as the stroke first reads them, which only an op's
 //!   own set can hold), and the first frame's previews over them with their seams: choosing, where
@@ -364,7 +373,9 @@ use stroke::{
 };
 
 use self::ahead::{AHEAD_STARVED, Ahead, HOVER_FAST, HOVER_SETTLED, Warming};
-use self::over::{DisplayReads, Installing, OnFutures, Open, Recorded, Remaining, on_futures};
+use self::over::{
+    DisplayReads, Installing, OnFutures, Open, Recorded, Remaining, on_futures, on_futures_reaching,
+};
 pub(crate) use self::resume::{finish_restored, unseen_view};
 use crate::camera::{Camera, Pixel};
 use crate::frame::{
@@ -1753,13 +1764,15 @@ impl Sculpting {
         }
         let mut installed: BTreeSet<TileKey> = BTreeSet::new();
         let (settings, projector) = (&self.settings, scene.projector);
-        let begun = on_futures(
+        let begun = on_futures_reaching(
             scene,
             (&self.state, &self.ahead),
             &self.strokes,
             &token,
             &mut installed,
             |surface| Stroke::begin(settings, id, &projector, surface, first),
+            // Its first drag walks the stroke's reach about the hit it begins at.
+            |begun| begun.as_ref().map(|engine| REACH_RADII * engine.radius()),
         );
         let engine = match begun {
             Ok(Some(engine)) => engine,
@@ -3117,7 +3130,7 @@ impl Brush for Sculpting {
         pen: &PenFrame,
         budget: &BrushBudget,
     ) -> Result<BrushReport> {
-        self.installing = Installing::new();
+        self.installing = Installing::in_step();
         self.keep_ahead();
         let view = context.camera.view(context.size);
         let mut report = BrushReport::default();

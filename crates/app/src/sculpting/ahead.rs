@@ -15,7 +15,9 @@ use sculpt::{Future, Futures, StoreSurface};
 use store::{OpId, TileStore};
 use stroke::{DVec3, Dab, Projector, REACH_RADII, Radius, ScreenPoint, Surface};
 
-use super::over::{FUTURES_TIME, Read, chain_of, install_in_time, needed, rounded_up};
+use super::over::{
+    FUTURES_TIME, Installing, Read, chain_of, install_in_time, needed, needed_past, rounded_up,
+};
 use super::{AHEAD_DABS, CATCH_UP_STARVED, Pending, Scene, Sculpting, StrokeOp};
 use crate::camera::Pixel;
 
@@ -436,10 +438,14 @@ impl Sculpting {
         };
         let store = scene.project.store();
         let ahead = self.ahead.of(store, earlier);
-        let Ok(wanted) = needed(store, scene.index, earlier, &[read], ahead) else {
+        let past = Some((&*token, &*installed));
+        let Ok(wanted) = needed_past(store, scene.index, earlier, &[read], ahead, past) else {
             return;
         };
         let missing: Vec<TileKey> = wanted.difference(installed).copied().collect();
+        // Its own time, whatever the previews' futures took of the call's: these are the ones
+        // the pen's next sample reads, on its path if they aren't in.
+        let mut installing = Installing::new();
         install_in_time(
             scene.project,
             scene.index,
@@ -447,7 +453,7 @@ impl Sculpting {
             earlier,
             (token, installed),
             &missing,
-            &mut self.installing,
+            &mut installing,
         );
     }
 }

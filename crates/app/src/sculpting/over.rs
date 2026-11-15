@@ -2,11 +2,13 @@
 //! needs, and getting them installed.
 //!
 //! The machinery of "Strokes over strokes still landing" in the module notes of [`super`]: how
-//! far an earlier stroke's remaining dabs can move each tile ([`Reach`], [`Moves`]), what a
-//! later stroke keeps of an earlier one ([`Remaining`]), the reads a call into the stroke engine
-//! makes ([`Recorded`], [`Read`]) and the tiles whose futures they need ([`needed`]), installing
-//! those ([`install`], [`install_in_time`]) until a call has read only installed futures
-//! ([`on_futures`]), and the strokes as the previews read them ([`Open`]).
+//! far an earlier stroke's remaining dabs can move each tile and where it can lie once they
+//! have landed ([`Reach`], [`Moves`], [`Region`]), what a later stroke keeps of an earlier one
+//! ([`Remaining`]), the reads a call into the stroke engine makes ([`Recorded`], [`Read`]) and
+//! the tiles whose futures they need ([`needed`], [`needed_past`]), installing those
+//! ([`install`], [`install_in_time`]) until a call has read only installed futures
+//! ([`on_futures`], [`on_futures_reaching`]), and the strokes as the previews read them
+//! ([`Open`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -35,9 +37,51 @@ pub(super) struct Reach {
     /// way, so a stroke raising a ridge moves its tiles outward and hardly sideways: their boxes
     /// grow that way alone, and a read beside the ridge needs none of them.
     pub(super) span: sculpt::Span,
+    /// How far they can move one of its vertices together, measured along each of
+    /// [`DIAGONALS`]: the least (at most 0) and the most (at least 0), each dab's
+    /// ([`sculpt::dab_span_along`]) summed over every dab that ever counted here. A ridge raised
+    /// along a diagonal spans its height along every axis, so `span` alone puts the tile
+    /// anywhere in a box that wide; these say it went along the diagonal, not across it
+    /// ([`Region`]).
+    pub(super) along: [(f64, f64); DIAGONALS.len()],
     /// The tile's correction scales as it was first reached: what its planes' rounding grows
     /// from ([`sculpt::rounding_bound`]).
     pub(super) scales: [f32; 3],
+}
+
+/// The directions, besides the axes, a tile's moves are bounded along ([`Reach::along`],
+/// [`Region`]): the diagonals of a cube's faces and of the cube, one of each pair of opposites.
+///
+/// With the axes, thirteen directions: any vector lies within 28° of one of them or of its
+/// opposite, so moves about one direction, as a ridge's dabs along their normals, are bounded
+/// across it to a fraction of their length.
+pub(super) const DIAGONALS: [[f64; 3]; 10] = [
+    [1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [1.0, 1.0, 1.0],
+    [1.0, 1.0, -1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, -1.0, -1.0],
+];
+
+/// The axes: the directions a tile's box is grown along ([`Reach::span`]).
+const AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The sizes of `direction`'s components, summed: the most its dot product with a vector whose
+/// components are each at most 1 in size can be.
+fn taxicab(direction: [f64; 3]) -> f64 {
+    let sizes = direction.iter().map(|part| part.abs());
+    sizes.sum()
+}
+
+/// `direction` as a vector.
+const fn vector(direction: [f64; 3]) -> DVec3 {
+    let [x, y, z] = direction;
+    DVec3::new(x, y, z)
 }
 
 impl Reach {
@@ -52,6 +96,21 @@ impl Reach {
     /// isn't a number counts as endless, as its span does: the tile is then asked for by every
     /// read.
     pub(super) fn count(&mut self, dab: &Dab) {
+        self.add(dab, None);
+    }
+
+    /// [`Reach::count`], the tile's positions at the pen-down of the dab's stroke lying in the
+    /// box `within`: the dab's spans are then of what it gives a vertex there, the share of its
+    /// strength its falloff leaves that far from its centre ([`sculpt::dab_span_along`]), not of
+    /// its whole strength. So a tile at the rim of a pile of dabs is bound to the little they
+    /// raise it, not to the pile's height.
+    pub(super) fn count_within(&mut self, dab: &Dab, within: &store::Aabb) {
+        self.add(dab, Some(within));
+    }
+
+    /// Counts `dab` here, its spans those of a vertex in the box `within`, or of any vertex it
+    /// reaches with `None`.
+    fn add(&mut self, dab: &Dab, within: Option<&store::Aabb>) {
         self.dabs += 1;
         let strength = f64::from(dab.strength.abs());
         self.strength += if strength.is_finite() {
@@ -59,7 +118,15 @@ impl Reach {
         } else {
             f64::INFINITY
         };
-        sculpt::add_span(&mut self.span, sculpt::dab_span(dab));
+        let axes = sculpt::dab_span_along(dab, &AXES, within);
+        let span = (axes.map(|(least, _)| least), axes.map(|(_, most)| most));
+        sculpt::add_span(&mut self.span, span);
+        let spans = sculpt::dab_span_along(dab, &DIAGONALS, within);
+        let sums = self.along.iter_mut().zip(spans);
+        for ((least, most), (low, high)) in sums {
+            *least += low;
+            *most += high;
+        }
     }
 }
 
@@ -128,6 +195,60 @@ impl<'a> Moves<'a> {
         Some(span)
     }
 
+    /// How far they can move a vertex of tile `key`, measured along each of [`DIAGONALS`], the
+    /// least and the most, their rounding included; `None` for a tile they don't reach.
+    ///
+    /// As [`Moves::span`] along the axes: each stroke's ([`Reach::along`]) summed, and the
+    /// finest work's rounding once for each stroke reaching the tile, which may lie any way, so
+    /// along a direction it counts by the sizes of the direction's components summed.
+    pub(super) fn span_along(&self, key: &TileKey) -> Option<[(f64, f64); DIAGONALS.len()]> {
+        let reaching = self.kept.iter().filter_map(|kept| kept.reach.get(key));
+        let mut along = [(0.0_f64, 0.0_f64); DIAGONALS.len()];
+        let (mut scales, mut strength, mut strokes) = ([0.0_f32; 3], 0.0_f64, 0.0_f64);
+        for reach in reaching {
+            let sums = along.iter_mut().zip(reach.along);
+            for ((least, most), (low, high)) in sums {
+                *least += low;
+                *most += high;
+            }
+            let found = scales.iter_mut().zip(reach.scales);
+            for (most, scale) in found {
+                *most = most.max(scale);
+            }
+            strength += reach.strength;
+            strokes += 1.0;
+        }
+        if strokes == 0.0 {
+            return None;
+        }
+        let rounding = strokes * sculpt::rounding_bound(scales, strength);
+        let rounded = along.iter_mut().zip(DIAGONALS);
+        for ((least, most), direction) in rounded {
+            let slack = rounding * taxicab(direction);
+            *least -= slack;
+            *most += slack;
+        }
+        Some(along)
+    }
+
+    /// Where every point of tile `key` lies once they have landed ([`Region`]): its grown box
+    /// ([`Moves::grown`]), and between the planes across each of [`DIAGONALS`] that its box in
+    /// `index` lies between, moved apart by their span of it along that diagonal
+    /// ([`Moves::span_along`]; not at all for a tile they don't reach). `None` for a tile
+    /// `index` has no box of.
+    pub(super) fn region(&self, index: &SpatialIndex, key: &TileKey) -> Option<Region> {
+        let corners = self.grown(index, key)?;
+        let stored = widened(index.bvh().bounds(key)?.aabb);
+        let spans = self.span_along(key).unwrap_or_default();
+        let mut along = [(0.0_f64, 0.0_f64); DIAGONALS.len()];
+        let slabs = along.iter_mut().zip(DIAGONALS).zip(spans);
+        for ((slab, direction), (least, most)) in slabs {
+            let (low, high) = box_along(stored, direction);
+            *slab = (low + least, high + most);
+        }
+        Some(Region { corners, along })
+    }
+
     /// The box every point of tile `key` lies in once they have landed: its box in `index`,
     /// which holds it as stored, grown by their span of it ([`Moves::span`]; not at all for a
     /// tile they don't reach), and by the rounding of its `f32` bits. `None` for a tile `index`
@@ -140,6 +261,102 @@ impl<'a> Moves<'a> {
         let (low, high) = widened(stored);
         Some((low + DVec3::new(lx, ly, lz), high + DVec3::new(hx, hy, hz)))
     }
+}
+
+/// Where a tile's points lie once the strokes still landing have landed, before its future is
+/// made ([`Moves::region`]): in a box, and between a pair of planes across each of
+/// [`DIAGONALS`].
+///
+/// The box alone ([`Moves::grown`]) is the tile's own grown by its dabs' spans along the axes:
+/// dabs piled along a diagonal make it as wide as the pile is high, every way, and a read far
+/// beside the pile lands in it. The planes cut it down to about the path the tile can take. A
+/// read that doesn't reach the region reads nothing of the tile's future
+/// ([`Region::ray_meets`], [`Region::ball_meets`]): both tests may say a read reaches it when
+/// it doesn't (the ball's tests the box and each pair of planes apart), never the other way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Region {
+    /// The box.
+    pub(super) corners: Corners,
+    /// For each of [`DIAGONALS`], the least and the most of a point's dot product with it.
+    pub(super) along: [(f64, f64); DIAGONALS.len()],
+}
+
+impl Region {
+    /// Whether `ray`, from its origin up to parameter `until`, meets the region: a part of it
+    /// lies in the box and between every pair of planes.
+    pub(super) fn ray_meets(&self, ray: &Ray, until: f64) -> bool {
+        let (low, high) = self.corners;
+        let (origin, direction) = (ray.origin(), ray.direction());
+        let Some(mut span) = ray_span_in_box(ray, (0.0, until), low, high) else {
+            return false;
+        };
+        let slabs = self.along.iter().zip(DIAGONALS);
+        for (&(least, most), across) in slabs {
+            let across = vector(across);
+            let (from, along) = (origin.dot(across), direction.dot(across));
+            let Some(within) = clipped(span, from, along, least, most) else {
+                return false;
+            };
+            span = within;
+        }
+        true
+    }
+
+    /// Whether the ball of `radius` about `center` may meet the region: it reaches the box, and
+    /// across each pair of planes its centre lies no farther than its radius outside them.
+    pub(super) fn ball_meets(&self, center: DVec3, radius: f64) -> bool {
+        let (low, high) = self.corners;
+        if box_distance_squared(center, low, high) > radius * radius {
+            return false;
+        }
+        let mut slabs = self.along.iter().zip(DIAGONALS);
+        slabs.all(|(&(least, most), across)| {
+            let across = vector(across);
+            // The ball's reach across the planes: its radius times the diagonal's length.
+            let reach = radius * across.length();
+            let at = center.dot(across);
+            at >= least - reach && at <= most + reach
+        })
+    }
+}
+
+/// The least and the most of the dot product with `direction` over the box `corners`.
+fn box_along((low, high): Corners, direction: [f64; 3]) -> (f64, f64) {
+    let sides = [(low.x, high.x), (low.y, high.y), (low.z, high.z)];
+    let parts = sides.iter().zip(direction);
+    let (mut least, mut most) = (0.0_f64, 0.0_f64);
+    for (&(a, b), weight) in parts {
+        least += (a * weight).min(b * weight);
+        most += (a * weight).max(b * weight);
+    }
+    (least, most)
+}
+
+/// The part of the parameters `span` at which a point moving from `from` by `along` a unit of
+/// parameter lies between `least` and `most`; `None` if none does.
+fn clipped(span: (f64, f64), from: f64, along: f64, least: f64, most: f64) -> Option<(f64, f64)> {
+    if along == 0.0 {
+        return (from >= least && from <= most).then_some(span);
+    }
+    let (a, b) = ((least - from) / along, (most - from) / along);
+    let within = (span.0.max(a.min(b)), span.1.min(a.max(b)));
+    (within.0 <= within.1).then_some(within)
+}
+
+/// The part of the parameters `span` of `ray` that lies in the box from `low` to `high` (the
+/// slab test, its boundary included); `None` if none does.
+fn ray_span_in_box(ray: &Ray, span: (f64, f64), low: DVec3, high: DVec3) -> Option<(f64, f64)> {
+    let (origin, direction) = (ray.origin(), ray.direction());
+    let axes = [
+        (origin.x, direction.x, low.x, high.x),
+        (origin.y, direction.y, low.y, high.y),
+        (origin.z, direction.z, low.z, high.z),
+    ];
+    let mut within = span;
+    for (from, along, least, most) in axes {
+        within = clipped(within, from, along, least, most)?;
+    }
+    Some(within)
 }
 
 /// `aabb`'s corners, a little apart: by the rounding of its `f32` bits.
@@ -241,7 +458,11 @@ impl Remaining {
                             })
                         }
                     };
-                    tile.count(dab);
+                    // Its vertices as the dab weighs them: in its box at the pen-down.
+                    match self.pen_down.bounds(key) {
+                        Some(within) => tile.count_within(dab, &within),
+                        None => tile.count(dab),
+                    }
                     self.most = self.most.max(tile.growth());
                 }
             }
@@ -400,9 +621,10 @@ impl<S: Surface> Surface for Recorded<'_, S> {
 
 /// The tiles `reads` may have read whose futures differ from the store's tiles.
 ///
-/// Of those the strokes `earlier` still change: each whose box in `index`, grown by how far their
-/// dabs can move it along each axis ([`Moves::grown`]), a read reaches, and those in the ring of
-/// any tile a ball reaches by its normals.
+/// Of those the strokes `earlier` still change: each a read reaches where it can lie once they
+/// have landed (its box in `index` grown by how far their dabs can move it, between the planes
+/// their moves keep it between: [`Moves::region`]), and those in the ring of any tile a ball
+/// reaches by its normals.
 ///
 /// What a later stroke's surface must have installed before that read for it to read the surface
 /// those strokes leave (the store's "Ops reserved ahead"): a tile they don't change is read as it
@@ -412,11 +634,15 @@ impl<S: Surface> Surface for Recorded<'_, S> {
 /// **Where the future is at hand** (`ahead`, the futures of `earlier` made ahead of the stroke,
 /// [`Ahead::of`]), the tile's two boxes are known exactly, with no growth: the one it has in
 /// `index`, which a read finds it in until its future is installed, and its future's
-/// ([`Future::bounds`]), which a read finds it in from then on. A read reaching neither reads
-/// nothing of the tile either way, so its future needn't be installed for it: the bound on how
-/// far the tile can move, which a heavy stroke makes many tiles wide, is only for the tiles
+/// ([`Future::bounds`]), which a read finds it in from then on (and only where the region holds
+/// it: the future's points lie in both, the box's corners needn't). A read reaching neither
+/// reads nothing of the tile either way, so its future needn't be installed for it: the bound on
+/// how far the tile can move, which a heavy stroke makes many tiles wide, is only for the tiles
 /// whose futures aren't made yet. The tiles in the ring of a tile a ball reaches are asked for as
 /// before, whatever their boxes: the ball reads that tile's normals, which read them.
+///
+/// With no future installed yet: [`needed_past`] says what a stroke that has some installed
+/// needs more.
 ///
 /// # Errors
 ///
@@ -428,29 +654,66 @@ pub(super) fn needed(
     reads: &[Read],
     ahead: Option<&BTreeMap<TileKey, Future>>,
 ) -> Result<BTreeSet<TileKey>, CacheError> {
+    needed_past(store, index, earlier, reads, ahead, None)
+}
+
+/// [`needed`] for the stroke reserved as `token` with the futures of the tiles `installed`
+/// installed (`past`), and `index` refitted to them ([`install`]): those among the tiles it
+/// names, and what the reads need besides.
+///
+/// **A tile installed lies where its future does**, exactly: in the box of the shape the store
+/// installed for the stroke ([`TileStore::installed_bounds_of`]), where the stroke reads it, so
+/// a read that doesn't reach that box reads nothing of it. Its box in `index` holds the tile as
+/// stored too, and growing that again by the dabs that made the future would say the tile may
+/// lie beyond where it is: a ball there would count as reading its normals, and so ask for the
+/// tiles of its ring; those, installed in turn, for theirs: the stroke would install its way
+/// outward a ring a round over a heavy stroke, with reads that never changed.
+///
+/// # Errors
+///
+/// As [`TileStore::normal_inputs`].
+pub(super) fn needed_past(
+    store: &TileStore,
+    index: &SpatialIndex,
+    earlier: &[Pending],
+    reads: &[Read],
+    ahead: Option<&BTreeMap<TileKey, Future>>,
+    past: Option<(&ReservedOp, &BTreeSet<TileKey>)>,
+) -> Result<BTreeSet<TileKey>, CacheError> {
     let moves = Moves::of(earlier);
     let changed = |key: &TileKey| moves.changed(key);
     let most = moves.most();
-    // The boxes a read must reach to read anything of tile `key`: its box in the index grown by
-    // how far it can move; or, its future at hand, that box as it is and its future's.
-    let boxes = |key: &TileKey| -> Option<(Corners, Option<Corners>)> {
+    // Whether a read reaches tile `key`: where the tile can lie once the strokes have landed
+    // ([`Moves::region`]); or, its future at hand, its box in the index as it is, or its
+    // future's where the region holds it (every point of the future lies in both). `meets` says
+    // whether the read meets a box, `may_meet` whether it may meet a region; a tile with no box
+    // in the index counts as reached. A tile installed is reached in its shape's box (or, should
+    // the store not say it, in its box in the index, which holds it).
+    let reaches = |key: &TileKey,
+                   meets: &dyn Fn(DVec3, DVec3) -> bool,
+                   may_meet: &dyn Fn(&Region) -> bool|
+     -> bool {
+        let Some(region) = moves.region(index, key) else {
+            return true;
+        };
+        if let Some((token, _)) = past.filter(|(_, installed)| installed.contains(key)) {
+            let shape = store.installed_bounds_of(token, key);
+            let fitted = index.bvh().bounds(key).map(|bounds| bounds.aabb);
+            let holds = shape.or(fitted).map(widened);
+            // The region, grown from the tile's box in the index, holds the future still.
+            return holds.is_none_or(|(low, high)| meets(low, high) && may_meet(&region));
+        }
         let exact = ahead
             .and_then(|ahead| ahead.get(key))
             .and_then(Future::bounds);
-        match exact {
-            Some(exact) => {
-                let stored = index.bvh().bounds(key)?.aabb;
-                Some((widened(stored), Some(widened(exact))))
+        let stored = index.bvh().bounds(key).map(|bounds| widened(bounds.aabb));
+        match exact.zip(stored) {
+            Some((exact, stored)) => {
+                let future = widened(exact);
+                meets(stored.0, stored.1) || (meets(future.0, future.1) && may_meet(&region))
             }
-            None => Some((moves.grown(index, key)?, None)),
+            None => may_meet(&region),
         }
-    };
-    // Whether a read reaches tile `key`, `meets` saying whether it meets a box; a tile with no
-    // box in the index counts as reached.
-    let reaches = |key: &TileKey, meets: &dyn Fn(DVec3, DVec3) -> bool| -> bool {
-        boxes(key).is_none_or(|(stored, future)| {
-            meets(stored.0, stored.1) || future.is_some_and(|future| meets(future.0, future.1))
-        })
     };
     let mut needed: BTreeSet<TileKey> = BTreeSet::new();
     for read in reads {
@@ -458,7 +721,11 @@ pub(super) fn needed(
             Read::Ray { ray, until } => {
                 let crossed = moves.tiles().filter(|key| {
                     !needed.contains(*key)
-                        && reaches(key, &|low, high| ray_meets_box(&ray, until, low, high))
+                        && reaches(
+                            key,
+                            &|low, high| ray_meets_box(&ray, until, low, high),
+                            &|region| region.ray_meets(&ray, until),
+                        )
                 });
                 let crossed: Vec<TileKey> = crossed.copied().collect();
                 needed.extend(crossed);
@@ -472,9 +739,11 @@ pub(super) fn needed(
                 let (at, query) = (center.to_f32(), within as f32);
                 let near = index.query_sphere(at, query);
                 for key in near {
-                    let touched = reaches(&key, &|low, high| {
-                        box_distance_squared(center, low, high) <= radius * radius
-                    });
+                    let touched = reaches(
+                        &key,
+                        &|low, high| box_distance_squared(center, low, high) <= radius * radius,
+                        &|region| region.ball_meets(center, radius),
+                    );
                     if !touched {
                         continue;
                     }
@@ -496,27 +765,7 @@ pub(super) type Corners = (DVec3, DVec3);
 /// Whether `ray`, from its origin up to parameter `until`, meets the box from `low` to `high`
 /// (the slab test, its boundary included).
 pub(super) fn ray_meets_box(ray: &Ray, until: f64, low: DVec3, high: DVec3) -> bool {
-    let (origin, direction) = (ray.origin(), ray.direction());
-    let axes = [
-        (origin.x, direction.x, low.x, high.x),
-        (origin.y, direction.y, low.y, high.y),
-        (origin.z, direction.z, low.z, high.z),
-    ];
-    let mut span = (0.0_f64, until);
-    for (from, along, least, most) in axes {
-        if along == 0.0 {
-            if from < least || from > most {
-                return false;
-            }
-            continue;
-        }
-        let (a, b) = ((least - from) / along, (most - from) / along);
-        span = (span.0.max(a.min(b)), span.1.min(a.max(b)));
-        if span.0 > span.1 {
-            return false;
-        }
-    }
-    true
+    ray_span_in_box(ray, (0.0, until), low, high).is_some()
 }
 
 /// The squared distance from `point` to the box from `low` to `high`: 0 inside it.
@@ -625,16 +874,55 @@ pub(super) fn install(
 /// futures can't be had, or a run still finds some missing after [`FUTURE_ROUNDS`].
 pub(super) fn on_futures<T>(
     scene: &mut Scene<'_>,
+    both: (&sculpt::Stroke, &Ahead),
+    earlier: &[Pending],
+    token: &ReservedOp,
+    installed: &mut BTreeSet<TileKey>,
+    call: impl FnMut(&mut Recorded<'_, StoreSurface<'_>>) -> T,
+) -> Result<T, OnFutures> {
+    on_futures_reaching(scene, both, earlier, token, installed, call, |_| None)
+}
+
+/// [`on_futures`], installing besides what the call after this one reads about this one's hit.
+///
+/// `reach` says, of a run's result, how far about the first point it hit that is (a stroke
+/// begun: its reach, which its first drag walks; `None` for nothing more).
+///
+/// **What a run is asked for,** so that a `Down` over strokes still landing makes the futures
+/// it reads and few besides, in few rounds:
+///
+/// - **Its first read's alone, while that lacks one.** A call's first read is a raycast, and
+///   everything after it is read about its hit: over a stroke that raised the surface the hit, as
+///   stored, lies under the one the stroke reads, and what a run reads about it there the stroke
+///   may never read. So the futures along the ray go in first, and the run after reads about the
+///   right hit.
+/// - **Then everything it read, and what `reach` adds:** installing a future early is always right
+///   (it is the surface the stroke reads there, whenever it comes to), and the futures of a `Down`
+///   and of its first drag are then made together on the workers, in one round, where the drag
+///   would have found its own missing a pen report later and made them alone.
+/// - **Those made ahead before any is made:** where a run lacks futures at hand and others not,
+///   those at hand go in alone, which costs next to nothing, and the run after says what is still
+///   lacking. Often nothing: a run with nothing installed hits the surface as stored, and reads on
+///   the way tiles the hit on the futures leaves unread.
+///
+/// # Errors
+///
+/// As [`on_futures`].
+pub(super) fn on_futures_reaching<T>(
+    scene: &mut Scene<'_>,
     (state, ahead): (&sculpt::Stroke, &Ahead),
     earlier: &[Pending],
     token: &ReservedOp,
     installed: &mut BTreeSet<TileKey>,
     mut call: impl FnMut(&mut Recorded<'_, StoreSurface<'_>>) -> T,
+    reach: impl Fn(&T) -> Option<f64>,
 ) -> Result<T, OnFutures> {
     let ahead = ahead.of(scene.project.store(), earlier);
     let mut futures: Option<Futures<'_>> = None;
+    // Whether the call's first read has every future it reads: it then reads the same again.
+    let mut first_in = false;
     for _ in 0..FUTURE_ROUNDS {
-        let (made, reads) = {
+        let (made, mut reads) = {
             let mut surface = StoreSurface::of_reserved(scene.project.store(), scene.index, token)
                 .map_err(OnFutures::Surface)?;
             let mut recorded = Recorded {
@@ -646,8 +934,34 @@ pub(super) fn on_futures<T>(
             surface.finish().map_err(OnFutures::Surface)?;
             (made, reads)
         };
-        let wanted = needed(scene.project.store(), scene.index, earlier, &reads, ahead)
-            .map_err(|_why| OnFutures::Futures)?;
+        let store = scene.project.store();
+        let asked = |read: &[Read], has: &BTreeSet<TileKey>| {
+            let past = Some((token, has));
+            needed_past(store, scene.index, earlier, read, ahead, past)
+                .map_err(|_why| OnFutures::Futures)
+        };
+        let first = reads.first().map(std::slice::from_ref);
+        let of_first = match first {
+            Some(first) if !first_in => Some(asked(first, installed)?),
+            _ => None,
+        };
+        let wanted = match of_first {
+            Some(of_first) if !of_first.is_subset(installed) => of_first,
+            _ => {
+                first_in = true;
+                let hit = reads.iter().find_map(|read| match *read {
+                    Read::Ball { center, .. } => Some(center),
+                    Read::Ray { .. } => None,
+                });
+                if let Some((center, reach)) = hit.zip(reach(&made)) {
+                    reads.push(Read::Ball {
+                        center,
+                        radius: rounded_up(center, reach),
+                    });
+                }
+                asked(&reads, installed)?
+            }
+        };
         if wanted.is_subset(installed) {
             return Ok(made);
         }
@@ -657,6 +971,15 @@ pub(super) fn on_futures<T>(
             let chain = chain_of(earlier).ok_or(OnFutures::Futures)?;
             Futures::new(scene.project.store(), state, &chain).map_err(|_why| OnFutures::Futures)?
         };
+        let lacking = wanted.difference(installed);
+        let (at_hand, to_make): (BTreeSet<TileKey>, BTreeSet<TileKey>) = lacking
+            .copied()
+            .partition(|key| ahead.is_some_and(|ahead| ahead.contains_key(key)));
+        let now = if at_hand.is_empty() || to_make.is_empty() {
+            &wanted
+        } else {
+            &at_hand
+        };
         install(
             scene.project,
             scene.index,
@@ -664,7 +987,7 @@ pub(super) fn on_futures<T>(
             earlier,
             token,
             installed,
-            &wanted,
+            now,
         )?;
         futures = Some(made_futures);
     }
@@ -691,14 +1014,27 @@ pub(super) struct Installing {
     /// Whether it has installed any: the first futures of a call are always installed, so the
     /// calls make progress however dear one is.
     pub(super) any: bool,
+    /// Whether the call is a step, on the pen's path: the futures only a display preview reads
+    /// are then installed from those made ahead, in the time left, and none is made
+    /// ([`Open::ready`]).
+    pub(super) in_step: bool,
 }
 
 impl Installing {
-    /// A call's, its time from now.
+    /// A call's off the pen's path (a `prepare`, a landing step), its time from now.
     pub(super) fn new() -> Self {
         Self {
             until: Instant::now() + FUTURES_TIME,
             any: false,
+            in_step: false,
+        }
+    }
+
+    /// A step's, on the pen's path, its time from now.
+    pub(super) fn in_step() -> Self {
+        Self {
+            in_step: true,
+            ..Self::new()
         }
     }
 
@@ -801,24 +1137,28 @@ impl OpenStrokes for Open<'_> {
         let reads: Vec<Read> = balls.collect();
         let store = self.project.store();
         let ahead = self.ahead.of(store, earlier);
-        let Ok(mut wanted) = needed(store, self.index, earlier, &reads, ahead) else {
+        let past = Some((&*token, &*installed));
+        let Ok(wanted) = needed_past(store, self.index, earlier, &reads, ahead, past) else {
             return false;
         };
         // The tiles the strokes before still change, as they land: a future of one landed is
         // the tile itself, so none is installed.
         let moves = Moves::of(earlier);
         let changed = |key: &TileKey| moves.changed(key);
+        let mut under_displays: BTreeSet<TileKey> = BTreeSet::new();
         if !displays.is_empty() {
             let under = stroke
                 .display_reads
                 .get_or_insert_with(|| display_reads(store, earlier));
             let read = displays.iter().filter_map(|display| under.get(display));
             for tiles_read in read {
-                wanted.extend(tiles_read.iter().filter(|key| changed(key)));
+                let still = tiles_read.iter().filter(|key| changed(key));
+                under_displays.extend(still.filter(|key| !wanted.contains(key)));
             }
         }
+        // What the dabs' own previews read first: a dab is shown only once it is in.
         let missing: Vec<TileKey> = wanted.difference(installed).copied().collect();
-        install_in_time(
+        let own = install_in_time(
             self.project,
             self.index,
             (self.state, ahead),
@@ -826,7 +1166,36 @@ impl OpenStrokes for Open<'_> {
             (token, installed),
             &missing,
             self.installing,
-        )
+        );
+        if !own || under_displays.is_empty() {
+            return own;
+        }
+        // Then what only the display previews read. On the pen's path none of it is made, and
+        // none installed past the step's time: a display preview without it stays the earlier
+        // stroke's until a `prepare` has made it this stroke's
+        // ([`sculpt::Preview::take_over_displays`]), and no frame of the pen waits for a
+        // workers' batch of futures (the dearest tile's replay) it doesn't draw the dab with.
+        let under = under_displays.difference(installed);
+        let mut under: Vec<TileKey> = under.copied().collect();
+        let every = under.len();
+        if self.installing.in_step {
+            under.retain(|key| ahead.is_some_and(|ahead| ahead.contains_key(key)));
+            if !under.is_empty() && Instant::now() >= self.installing.until {
+                return false;
+            }
+            // Those at hand count as the step's first: they go in while its time lasts.
+            self.installing.any = true;
+        }
+        let made = install_in_time(
+            self.project,
+            self.index,
+            (self.state, ahead),
+            earlier,
+            (token, installed),
+            &under,
+            self.installing,
+        );
+        made && under.len() == every
     }
 }
 
