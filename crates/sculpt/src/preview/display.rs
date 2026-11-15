@@ -127,6 +127,10 @@ mod tests;
 /// What a sum of bounds is multiplied by: `1 + 2⁻¹⁹`, more than its roundings can have taken off.
 const SLACK: f64 = 1.0 + 1.0 / 524_288.0;
 
+/// The number a display vertex notes as its oldest dab drawn when it is drawn with none
+/// (`DisplayState::oldest`): past every dab's.
+const NO_DAB: u32 = u32::MAX;
+
 /// What a bound is raised by per unit of the largest coordinate it read: `2⁻¹⁷`.
 const MAGNITUDE_SLACK: f64 = 1.0 / 131_072.0;
 
@@ -224,6 +228,19 @@ pub(super) struct DisplayState {
     turned: Vec<bool>,
     /// What is drawn, `D`.
     drawn: Vec<Vec3>,
+    /// Per vertex, the bits `drawn` was last made from: the base as the tile was made, or the
+    /// store's bits it was last rebased on ([`DisplayState::rebase`], which keeps the rule).
+    ///
+    /// **The rule:** `drawn[v]` is `based[v]` moved by the dabs of the stroke from `oldest[v]`
+    /// on that move `P0(v)`, in order. A dab shown adds its move to `drawn` and may lower
+    /// `oldest`; a rebase makes all three again unless it finds the store's bits to be
+    /// `based[v]` and `oldest[v]` still to land, when what is drawn is what making it again
+    /// gives: the same base moved by the same dabs. Nothing else writes them, and a vertex
+    /// drawn with a dab no longer to land (landed, or dropped) is always made again.
+    based: Vec<Vec3>,
+    /// Per vertex, the number among the strokes' dabs of the oldest whose move `drawn` holds
+    /// since `based` was read; [`NO_DAB`] if it holds none (see `based`).
+    oldest: Vec<u32>,
     /// `G`: the pen-down positions moved by every dab of the stroke, summed in `f64`.
     ideal: Vec<[f64; 3]>,
     /// The record's roughness.
@@ -659,6 +676,8 @@ impl DisplayState {
             Base::Store => now,
             Base::PenDown => p0.clone(),
         };
+        let based = drawn.clone();
+        let oldest = vec![NO_DAB; drawn.len()];
         let frames: Vec<[Vec3; 2]> = n0.iter().copied().map(frame_of).collect();
         let cell_growth = growth_of(pen_down_bound);
         let quads = quads_of(&p0, side, cell_growth);
@@ -685,6 +704,8 @@ impl DisplayState {
             normals: n0.clone(),
             turned: vec![false; p0.len()],
             drawn,
+            based,
+            oldest,
             p0,
             n0,
             frames,
@@ -708,7 +729,7 @@ impl DisplayState {
             state.replayed = near.len();
             for n in near {
                 if let Some(dab) = dabs.stroke.get(n) {
-                    state.take(dab, n >= dabs.first_pending);
+                    state.take(dab, (n >= dabs.first_pending).then_some(n));
                 }
             }
         }
@@ -725,6 +746,8 @@ impl DisplayState {
             + size_of_val(self.normals.as_slice())
             + size_of_val(self.turned.as_slice())
             + size_of_val(self.drawn.as_slice())
+            + size_of_val(self.based.as_slice())
+            + size_of_val(self.oldest.as_slice())
             + size_of_val(self.ideal.as_slice())
             + size_of_val(self.roughness.as_slice())
             + size_of_val(self.quads.as_slice())
@@ -743,10 +766,10 @@ impl DisplayState {
     }
 
     /// Adds `dab` to the preview, after every dab it holds: its move to what is drawn if
-    /// `drawn` (a dab still to land), and to the normals, `G` and the bound in any case. Returns
-    /// whether it touched the preview (counted in its bound, if nothing else): it is to be
-    /// handed to the store again.
-    pub(super) fn take(&mut self, dab: &Imprint, drawn: bool) -> bool {
+    /// `drawn` (a dab still to land, with its number among the strokes' dabs), and to the
+    /// normals, `G` and the bound in any case. Returns whether it touched the preview (counted
+    /// in its bound, if nothing else): it is to be handed to the store again.
+    pub(super) fn take(&mut self, dab: &Imprint, drawn: Option<usize>) -> bool {
         if !touches(self.bounds.as_ref(), dab) {
             return false;
         }
@@ -816,10 +839,15 @@ impl DisplayState {
 
     /// Moves the vertices of `range` by `dab`: what it moves and turns of them (see
     /// [`DisplayState::take`]). Returns whether it moved any.
-    fn move_vertices(&mut self, dab: &Imprint, drawn: bool, range: Range<usize>) -> bool {
+    fn move_vertices(&mut self, dab: &Imprint, drawn: Option<usize>, range: Range<usize>) -> bool {
         let mut moved = false;
+        // A number past what is kept counts as the first: the vertex is then made again by
+        // every landing, never left standing on a dab that can't be told from another.
+        let number = drawn.map(|number| u32::try_from(number).unwrap_or(0).min(NO_DAB - 1));
         let p0 = self.p0.get(range.clone()).unwrap_or_default();
+        let oldest_drawn = self.oldest.get_mut(range.clone()).unwrap_or_default();
         let drawn_now = self.drawn.get_mut(range.clone()).unwrap_or_default();
+        let drawn_now = drawn_now.iter_mut().zip(oldest_drawn);
         let ideals = self.ideal.get_mut(range.clone()).unwrap_or_default();
         let frames = self.frames.get(range.clone()).unwrap_or_default();
         let turns = self.turn.get_mut(range.clone()).unwrap_or_default();
@@ -830,14 +858,15 @@ impl DisplayState {
             .zip(ideals)
             .zip(frames.iter().zip(turns))
             .zip(any_turn);
-        for ((((p, out), ideal), (frame, turn)), turned) in vertices {
+        for ((((p, (out, oldest)), ideal), (frame, turn)), turned) in vertices {
             let at = [p.x, p.y, p.z];
             match draw_imprint_vertex(&Smoothstep, dab, at) {
                 Some(w) if w != 0.0 => {
                     moved = true;
                     let [x, y, z] = Draw::moved(dab, w);
-                    if drawn {
+                    if let Some(number) = number {
                         *out = *out + Vec3::new(x, y, z);
+                        *oldest = (*oldest).min(number);
                     }
                     *ideal = [
                         ideal[0] + f64::from(x),
@@ -865,44 +894,72 @@ impl DisplayState {
     /// Rebases the vertices inside finest tiles `changed` (gathered in `blocks.now`) on the
     /// store's bits, moved by those of `dabs` still to land: after a landing changed them.
     /// Returns whether any vertex's bits changed.
+    ///
+    /// With `stands`, a vertex is made again only where that can change it: where the store's
+    /// bits aren't those it was last made from, or it is drawn with a dab no longer to land
+    /// (which the store's bits now hold, or that was dropped). Any other is, bit for bit, what
+    /// making it again gives (the rule of `based`): a landing costs the vertices its dabs moved,
+    /// not every dab still to land at every vertex of the tiles it reached. Without, every one
+    /// is made again.
     pub(super) fn rebase(
         &mut self,
         finest: Level,
         blocks: &Blocks,
         changed: &BTreeSet<TileKey>,
         dabs: StrokeDabs<'_>,
+        stands: bool,
     ) -> bool {
         let mut any = false;
+        // Past what a vertex can note, no dab counts as still to land.
+        let first_pending = u32::try_from(dabs.first_pending).unwrap_or(NO_DAB);
         for under in changed {
             let Some(block) = blocks.now.get(under) else {
                 continue;
             };
             let vertices = vertices_in(&self.key, finest, under);
-            // The dabs still to land near these vertices: the others move none of them.
-            let starts = vertices
-                .iter()
-                .filter_map(|&(v, ..)| self.p0.get(v).copied());
-            let starts: Vec<Vec3> = starts.collect();
-            let near = bounds_of_points(&starts)
-                .map_or_else(Vec::new, |bounds| dabs.near(&bounds, dabs.first_pending));
-            let near = near.iter().filter_map(|&n| dabs.stroke.get(n));
-            let pending: Vec<&Imprint> = near.collect();
-            for (v, col, row) in vertices {
-                let (Some(out), Some(start)) = (self.drawn.get_mut(v), self.p0.get(v)) else {
+            // The dabs still to land near these vertices (the others move none of them), each
+            // with its number, looked up once a vertex is made again.
+            let mut pending: Option<Vec<(u32, &Imprint)>> = None;
+            for &(v, col, row) in &vertices {
+                let (Some(out), Some(from)) = (self.drawn.get_mut(v), self.based.get_mut(v)) else {
                     continue;
                 };
-                let mut at = block.get(i64::from(col), i64::from(row));
-                for dab in &pending {
-                    if let Some(w) =
-                        draw_imprint_vertex(&Smoothstep, dab, [start.x, start.y, start.z])
+                let (Some(oldest), Some(start)) = (self.oldest.get_mut(v), self.p0.get(v)) else {
+                    continue;
+                };
+                let now = block.get(i64::from(col), i64::from(row));
+                if stands && from.to_bits() == now.to_bits() && *oldest >= first_pending {
+                    continue;
+                }
+                let pending = pending.get_or_insert_with(|| {
+                    let starts = vertices
+                        .iter()
+                        .filter_map(|&(other, ..)| self.p0.get(other).copied());
+                    let starts: Vec<Vec3> = starts.collect();
+                    let near = bounds_of_points(&starts)
+                        .map_or_else(Vec::new, |bounds| dabs.near(&bounds, dabs.first_pending));
+                    let near = near.iter().filter_map(|&n| {
+                        let number = u32::try_from(n).unwrap_or(0).min(NO_DAB - 1);
+                        Some((number, dabs.stroke.get(n)?))
+                    });
+                    near.collect()
+                });
+                let at = [start.x, start.y, start.z];
+                let mut moved = now;
+                let mut first = NO_DAB;
+                for &(number, dab) in pending.iter() {
+                    if let Some(w) = draw_imprint_vertex(&Smoothstep, dab, at)
                         && w != 0.0
                     {
                         let [x, y, z] = Draw::moved(dab, w);
-                        at = at + Vec3::new(x, y, z);
+                        moved = moved + Vec3::new(x, y, z);
+                        first = first.min(number);
                     }
                 }
-                if out.to_bits() != at.to_bits() {
-                    *out = at;
+                *from = now;
+                *oldest = first;
+                if out.to_bits() != moved.to_bits() {
+                    *out = moved;
                     any = true;
                 }
             }

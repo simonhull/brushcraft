@@ -151,6 +151,21 @@
 //! index says (or the later stroke that found it), and it is looked at again if so. Untouched
 //! tiles among them are forgotten, to be looked at again.
 //!
+//! **A landing costs what it lands, not what is shown.** Made from the store, a preview
+//! replays every dab still shown at every point, whatever the landing changed. So:
+//!
+//! - a preview that stays its stroke's is made again **from what it is** (the `standing` module):
+//!   the store's tile is gathered and compared, point by point, with the block the preview was made
+//!   from, and only the points whose base moved, or that a landed dab moved, are made again. The
+//!   others are, bit for bit, what making them again gives: the same base moved by the same dabs in
+//!   the same order. A display preview's vertices likewise (`DisplayState::rebase`). A tile the
+//!   landing stroke looked at and moved nothing of stays untouched without being gathered: the dabs
+//!   still shown are among those it tried.
+//! - a landing may be **taken in later** ([`Preview::land_later`]): noted, the previews left
+//!   showing the surface as it was before it, exactly, until [`Preview::settle`] or a call that
+//!   reads the store's tiles takes it in. Under a long stroke that lands for seconds, nothing is
+//!   made again until its last dab lands, when there is nothing left to replay.
+//!
 //! Once no dab is shown, no tile is previewed.
 
 use std::collections::hash_map::Entry;
@@ -169,12 +184,14 @@ use crate::apply::{SculptError, imprint_of};
 mod dabs;
 mod display;
 mod seams;
+mod standing;
 mod strokes;
 
 use dabs::DabIndex;
 pub use display::rounding_bound;
 use display::{Base, DisplayState, StrokeDabs};
 use seams::Place;
+use standing::{Kept, Outcome, Standing};
 use strokes::Lone;
 pub use strokes::OpenStrokes;
 
@@ -231,6 +248,28 @@ struct Moving {
     fate: Fate,
     /// Whether it had a preview as the call began.
     previewed: bool,
+    /// What is kept of it for a landing to compare the store with ([`Keeping`]).
+    base: Keeping,
+    /// The number of the newest dab of the call that moved it ([`Preview::number_of`]).
+    last: Option<u64>,
+}
+
+/// What a tile being moved keeps for the landings to come ([`Kept::base`]).
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one a tile being moved, beside the two blocks it holds inline already: a box would \
+              allocate for each"
+)]
+enum Keeping {
+    /// Nothing: a preview taken from the store to move on (what is kept of it stays), or one
+    /// drawn from a pen-down block.
+    Nothing,
+    /// Its base is the store's tile, and that is its pen-down block, bit for bit (nothing it
+    /// reads has landed): no copy is made.
+    PenDown,
+    /// Its base is the store's tile: the block it was gathered from.
+    Copy(GatheredBlock),
 }
 
 /// What a call's dabs make of a tile being moved ([`Moving`]).
@@ -250,27 +289,40 @@ enum Fate {
 }
 
 impl Moving {
-    /// The `block` of tile `key` (its base), not moved yet, with its `pen_down` block.
-    fn of_store(key: TileKey, block: GatheredBlock, pen_down: GatheredBlock) -> Self {
+    /// The `block` of tile `key` (its base), not moved yet, with its `pen_down` block; `base`
+    /// is what a landing compares the store with ([`Moving::base`]).
+    fn of_store(
+        key: TileKey,
+        block: GatheredBlock,
+        pen_down: GatheredBlock,
+        base: Keeping,
+    ) -> Self {
         let bounds = bounds_of(&pen_down);
         Self {
             key,
+            base,
             block,
             pen_down,
             bounds,
             fate: Fate::Untouched,
             previewed: false,
+            last: None,
         }
     }
 
     /// Moves it by every one of `dabs`, in order: by each whose sphere its pen-down box touches.
-    fn move_by_every(&mut self, dabs: &[Imprint]) {
-        for dab in dabs {
+    /// `first` is the first of them's number ([`Preview::number_of`]).
+    fn move_by_every(&mut self, dabs: &[Imprint], first: u64) {
+        let numbered = (first..).zip(dabs);
+        for (number, dab) in numbered {
             if !touches(self.bounds.as_ref(), dab) {
                 continue;
             }
             match move_by(&mut self.block, &self.pen_down, dab) {
-                Some(true) => self.fate = Fate::Moved,
+                Some(true) => {
+                    self.fate = Fate::Moved;
+                    self.last = Some(number);
+                }
                 Some(false) => {}
                 None => {
                     self.fate = Fate::Lost;
@@ -390,6 +442,23 @@ pub struct Preview {
     /// Per preview a call looked around, the tiles whose previews may hold a vertex it holds
     /// ([`Neighbours`]).
     neighbours: BTreeMap<TileKey, Neighbours>,
+    /// How many dabs shown have landed since the strokes began: the number of the oldest dab
+    /// shown ([`Preview::number_of`]).
+    landed: u64,
+    /// How many of the oldest dabs in `shown` the store holds already, their landing not yet
+    /// taken in ([`Preview::land_later`], which says what that means and what may go on
+    /// meanwhile): every other field is as it was before they landed.
+    owed: usize,
+    /// Per finest tile previewed over the store's tile, what a landing makes it again from
+    /// ([`Kept`], which says when one is valid).
+    kept: BTreeMap<TileKey, Kept>,
+    /// About the bytes `kept` holds, kept up as it changes: told to the store with the display
+    /// previews' states ([`Preview::note_bytes`]).
+    kept_bytes: usize,
+    /// Whether every landing makes its previews from the store, none from what it is
+    /// ([`Preview::remake_every_landing`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    afresh: bool,
     /// About the bytes `finest_places`, `border_places` and `neighbours` hold, kept up as they
     /// are noted and let go ([`Preview::seams_counted`] counts them afresh): told to the store
     /// with the display previews' states ([`Preview::note_bytes`]).
@@ -662,7 +731,14 @@ impl Preview {
     /// How many dabs are shown and not yet landed.
     #[must_use]
     pub fn shown(&self) -> usize {
-        self.shown.len()
+        self.shown.len().saturating_sub(self.owed)
+    }
+
+    /// How many dabs have landed whose landing the previews haven't taken in yet
+    /// ([`Preview::land_later`]): none once [`Preview::settle`] has run.
+    #[must_use]
+    pub const fn owed(&self) -> usize {
+        self.owed
     }
 
     /// Shows `dabs` of the store's current stroke, after those shown already: moves the previews
@@ -766,6 +842,10 @@ impl Preview {
             return Ok(());
         }
         let base = base_of(strokes, op);
+        if base == Base::Store {
+            // Its tiles are gathered from the store: as the previews know it.
+            self.settle_first(strokes, stats)?;
+        }
         let before = self.shown.len();
         let mut taken = BTreeMap::new();
         let mut shown = {
@@ -1021,6 +1101,35 @@ impl Preview {
         self.seam_bytes = 0;
     }
 
+    /// Has every landing from here on make each preview it changed under from the store's tile
+    /// and every dab still shown, as [`Preview::rebase`] does, rather than from what it is (see
+    /// "Landing" in the module notes), or stops that: for the tests that the two show the same.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub const fn remake_every_landing(&mut self, afresh: bool) {
+        self.afresh = afresh;
+    }
+
+    /// How many finest previews have something kept for a landing to make them again from
+    /// (`Kept`), and about the bytes that holds: for tests and measurements.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn kept_for_landings(&self) -> (usize, usize) {
+        (self.kept.len(), self.kept_bytes)
+    }
+
+    /// Whether a landing may make previews again from what they are: always, but for a test
+    /// that asked for every one from the store ([`Preview::remake_every_landing`]).
+    const fn stands(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            !self.afresh
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            true
+        }
+    }
+
     /// How many previews have something kept for the stitches to come
     /// ([`Preview::forget_seams`] forgets it).
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1111,6 +1220,13 @@ impl Preview {
             });
             lost.copied().collect()
         };
+        if !lost.is_empty() && self.owed > 0 {
+            // Made again from the store's tiles: the landings owed are taken in first, and the
+            // seams looked at afresh, with the tiles that changed.
+            self.settle_first(strokes, stats)?;
+            seeds.append(&mut self.touched);
+            return self.stitch(strokes, seeds, stats);
+        }
         if !lost.is_empty() {
             for key in &lost {
                 self.finest_subs.remove(key);
@@ -1374,6 +1490,10 @@ impl Preview {
         op: Tag,
         dabs: &[Dab],
     ) -> Result<(), SculptError> {
+        let mut stats = PreviewStats::default();
+        // The previews take these over the store as it is: so must they know it.
+        let owed = self.owed > 0;
+        let settled = self.settle_first(strokes, &mut stats);
         let reserved = self.reserved_ops(strokes);
         let (mut store, index) = strokes.current();
         let imprints: Vec<Imprint> = dabs.iter().filter_map(|dab| imprint_of(dab).ok()).collect();
@@ -1387,14 +1507,24 @@ impl Preview {
         for dab in &imprints {
             self.push_stroke(op, *dab);
         }
-        if self.displays.is_empty() {
+        if self.displays.is_empty() && !owed {
             return Ok(());
         }
-        let mut stats = PreviewStats::default();
         let landed = self.land_applied(&mut store, op, &imprints, &reached, &reserved, &mut stats);
-        self.note_bytes(&mut store);
-        let closed = store.close_preview_epoch();
+        drop(store);
+        // The tiles a landing taken in made again meet the others as after any landing.
+        let seamed = if owed {
+            let touched = std::mem::take(&mut self.touched);
+            self.stitch(strokes, touched, &mut stats)
+        } else {
+            Ok(())
+        };
+        let (mut current, _) = strokes.current();
+        self.note_bytes(&mut current);
+        let closed = current.close_preview_epoch();
+        settled?;
         landed?;
+        seamed?;
         closed?;
         Ok(())
     }
@@ -1444,7 +1574,8 @@ impl Preview {
         let readers = lists.sum::<usize>() * (size_of::<TileKey>() + READER_BYTES);
         let stroke = self.stroke.len() * size_of::<Imprint>();
         let dabs = stroke + self.dab_index.bytes();
-        store.note_preview_state_bytes(states + readers + dabs + self.seam_bytes);
+        let kept = self.seam_bytes + self.kept_bytes;
+        store.note_preview_state_bytes(states + readers + dabs + kept);
     }
 
     /// Adds `dab`, of stroke `op`, to the strokes' dabs, and its strength to the overlaps of
@@ -1493,6 +1624,48 @@ impl Preview {
             first += segment.dabs;
         }
         Vec::new()
+    }
+
+    /// Where stroke `op`'s dabs begin among those shown; past them all for a stroke with none.
+    fn segment_start(&self, op: Tag) -> usize {
+        let mut first = 0;
+        for segment in &self.segments {
+            if segment.op == op {
+                return first;
+            }
+            first += segment.dabs;
+        }
+        first
+    }
+
+    /// The number of the dab at `place` among those shown, counting every dab the strokes have
+    /// shown from the first: what tells whether a dab that moved a preview has landed since
+    /// ([`Kept::last`]).
+    fn number_of(&self, place: usize) -> u64 {
+        self.landed
+            .saturating_add(u64::try_from(place).unwrap_or(u64::MAX))
+    }
+
+    /// Keeps `kept` for finest tile `key`'s preview, in place of what was kept for it.
+    fn keep_base(&mut self, key: TileKey, kept: Kept) {
+        self.kept_bytes += kept.bytes;
+        if let Some(old) = self.kept.insert(key, kept) {
+            self.kept_bytes = self.kept_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    /// Drops what is kept for finest tile `key`'s preview ([`Kept`]), and returns it: the
+    /// preview is no longer the one that was made from it.
+    fn forget_base(&mut self, key: &TileKey) -> Option<Kept> {
+        let old = self.kept.remove(key)?;
+        self.kept_bytes = self.kept_bytes.saturating_sub(old.bytes);
+        Some(old)
+    }
+
+    /// Drops what is kept for every preview ([`Kept`]).
+    fn forget_bases(&mut self) {
+        self.kept.clear();
+        self.kept_bytes = 0;
     }
 
     /// Notes `count` more dabs of stroke `op` shown, after every dab shown.
@@ -1563,6 +1736,8 @@ impl Preview {
     pub fn end_stroke(&mut self, store: &mut TileStore) -> Result<(), SculptError> {
         let mut stats = PreviewStats::default();
         let landed = self.shown.len();
+        // Every dab shown goes, landed and not yet taken in or dropped.
+        self.owed = 0;
         if landed > 0 {
             // Dropped dabs: nothing moves under the previews any more.
             self.shown.clear();
@@ -1601,6 +1776,8 @@ impl Preview {
         self.finest_places.clear();
         self.neighbours.clear();
         self.seam_bytes = 0;
+        self.forget_bases();
+        self.landed = 0;
         self.finest_subs.clear();
         self.display_subs.clear();
         store.take_pen_down_added();
@@ -1749,6 +1926,10 @@ impl Preview {
         let (known, fresh): (Vec<TileKey>, Vec<TileKey>) = display
             .into_iter()
             .partition(|key| self.displays.contains_key(key));
+        if !finest.is_empty() {
+            // Gathered from the store's tiles: as the previews know it.
+            self.settle_first(strokes, stats)?;
+        }
         let handed = {
             let (mut store, _) = strokes.current();
             self.publish(&mut store, &known, stats)
@@ -1902,9 +2083,13 @@ impl Preview {
         drawn: bool,
     ) -> Vec<TileKey> {
         let mut moving = self.take_states(keys);
+        // The dabs are the strokes' newest, noted already: each with its number among them.
+        let first = self.stroke.len().saturating_sub(dabs.len());
         let moved: Vec<bool> = store.par_map_mut(&mut moving, |state| {
-            dabs.iter()
-                .fold(false, |any, dab| state.take(dab, drawn) | any)
+            let numbered = (first..).zip(dabs);
+            numbered.fold(false, |any, (number, dab)| {
+                state.take(dab, drawn.then_some(number)) | any
+            })
         });
         let touched = moving.iter().zip(moved).filter(|&(_, moved)| moved);
         let touched: Vec<TileKey> = touched.map(|(state, _)| *state.key()).collect();
@@ -1951,6 +2136,13 @@ impl Preview {
         let (now, waiting): (Vec<TileKey>, Vec<TileKey>) = keys
             .iter()
             .partition(|key| ready(strokes, op, &[], &[**key]));
+        // One made over the store's tiles, for this stroke or as the oldest's stand-in, is made
+        // over the store as the previews know it.
+        let over_store = !now.is_empty() && base_of(strokes, op) == Base::Store;
+        let unmade = waiting.iter().any(|key| !self.displays.contains_key(key));
+        if over_store || unmade {
+            self.settle_first(strokes, stats)?;
+        }
         let made = if now.is_empty() {
             Ok(())
         } else {
@@ -2196,9 +2388,10 @@ impl Preview {
         let ops: BTreeSet<Tag> = taken.iter().map(|state| state.op).collect();
         let dabs: BTreeMap<Tag, StrokeDabs<'_>> =
             ops.into_iter().map(|op| (op, self.dabs_of(op))).collect();
+        let stands = self.stands();
         let rebased: Vec<bool> = store.par_map_mut(&mut taken, |state| {
             dabs.get(&state.op)
-                .is_some_and(|dabs| state.rebase(finest, &blocks, &under, *dabs))
+                .is_some_and(|dabs| state.rebase(finest, &blocks, &under, *dabs, stands))
         });
         drop(dabs);
         let moved = taken.iter().zip(rebased).filter(|&(_, rebased)| rebased);
@@ -2306,6 +2499,8 @@ impl Preview {
                     bounds,
                     fate: Fate::AsItWas,
                     previewed: true,
+                    base: Keeping::Nothing,
+                    last: None,
                 }),
                 _ => from_store.push(key),
             }
@@ -2316,13 +2511,16 @@ impl Preview {
         stats.gathered += gathered.len();
         let incremental = moving.len();
         moving.extend(gathered);
+        let before = self.shown.len();
         self.shown.extend(new.iter().copied());
         self.push_segment(op, new.len());
         stats.dabs += new.len();
         let all: Vec<Imprint> = self.segment_dabs(op);
+        let first_new = self.number_of(before);
+        let first_all = self.number_of(self.segment_start(op));
         let (old, fresh) = moving.split_at_mut(incremental);
-        store.par_map_mut(old, |tile| tile.move_by_every(new));
-        store.par_map_mut(fresh, |tile| tile.move_by_every(&all));
+        store.par_map_mut(old, |tile| tile.move_by_every(new, first_new));
+        store.par_map_mut(fresh, |tile| tile.move_by_every(&all, first_all));
         self.keep(store, op, moving, stats, taken)
     }
 
@@ -2359,47 +2557,107 @@ impl Preview {
         count: usize,
         drawn: &impl Drawn,
     ) -> Result<PreviewStats, SculptError> {
-        let count = count.min(self.shown.len());
-        self.fruitless.clear();
-        let landed: Vec<Imprint> = self.shown.drain(..count).collect();
-        let reach: Vec<Vec<TileKey>> = self.reach.drain(..count.min(self.reach.len())).collect();
-        for gone in self.pop_segments(count) {
-            self.found.remove(&gone);
+        self.owed += count.min(self.shown());
+        self.settle_over(strokes, drawn)
+    }
+
+    /// Notes the oldest `count` dabs shown landed, as [`Preview::land`], and leaves what is
+    /// shown as it is: the previews go on showing the surface as it was before those dabs
+    /// landed, moved by them and by every dab shown since, until the landing is taken in
+    /// ([`Preview::settle`]). So a landing costs nothing here, however many dabs are shown;
+    /// the caller settles when it has the time, or never until the stroke has landed, when
+    /// there is little left to make again. Closes no epoch unless it settles.
+    ///
+    /// # What is shown meanwhile
+    ///
+    /// Exactly what was shown before the landing: every preview, bit for bit, the one made from
+    /// the store as it then was. Nothing is approximated; the landing is not yet seen, that is
+    /// all, and what it would change in the picture is the stored encoding's rounding.
+    ///
+    /// **It stays one picture** because nothing drawn reads the store's tiles the landing
+    /// changed: a landed dab changes the tiles its sphere reaches, which stay held in the store
+    /// (a renderer draws a held tile from its preview alone, and the refresh leaves the display
+    /// tiles above it) until the landing is taken in. Everything else the store's tiles are
+    /// read for goes by the store as it is: placement and raycasts (the pen-down surface),
+    /// the futures a later stroke reads, saves.
+    ///
+    /// **What may go on meanwhile:** dabs shown of a stroke whose op is reserved (its previews
+    /// are made over its futures, which a landing doesn't move), the stroke's own previews
+    /// moved by new dabs, seams stitched. Whatever would make a preview from the store's tiles
+    /// (a tile gathered for the landing stroke, a display preview made over the store, a
+    /// preview a renderer waits for, dabs applied at once, a rebase) takes the landing in
+    /// first, itself: no call ever mixes the store as it is with previews of the store as it
+    /// was. It settles at once, too, if the landing leaves the oldest stroke no dab shown: its
+    /// op ends next, and the next stroke's previews become the store's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`], if it settles.
+    pub fn land_later(
+        &mut self,
+        store: &mut TileStore,
+        index: &SpatialIndex,
+        count: usize,
+        drawn: &impl Drawn,
+    ) -> Result<PreviewStats, SculptError> {
+        self.land_later_over(&mut Lone { store, index }, count, drawn)
+    }
+
+    /// [`Preview::land_later`] with the dabs shown of `strokes`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`], if it settles.
+    pub fn land_later_over(
+        &mut self,
+        strokes: &mut impl OpenStrokes,
+        count: usize,
+        drawn: &impl Drawn,
+    ) -> Result<PreviewStats, SculptError> {
+        let count = count.min(self.shown());
+        self.owed += count;
+        let oldest = self.segments.front().map_or(0, |front| front.dabs);
+        if self.owed >= oldest {
+            return self.settle_over(strokes, drawn);
         }
-        let mut stats = PreviewStats {
-            dabs: landed.len(),
+        Ok(PreviewStats {
+            dabs: count,
             ..PreviewStats::default()
-        };
-        if landed.is_empty() {
+        })
+    }
+
+    /// Takes in the landings noted and not yet seen ([`Preview::land_later`]): every tile whose
+    /// positions or ring they can have changed is made again over the store as it is now, as
+    /// [`Preview::land`] of all those dabs at once makes them. Closes the call's preview epoch
+    /// if there was any.
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`].
+    pub fn settle(
+        &mut self,
+        store: &mut TileStore,
+        index: &SpatialIndex,
+        drawn: &impl Drawn,
+    ) -> Result<PreviewStats, SculptError> {
+        self.settle_over(&mut Lone { store, index }, drawn)
+    }
+
+    /// [`Preview::settle`] with the dabs shown of `strokes`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`].
+    pub fn settle_over(
+        &mut self,
+        strokes: &mut impl OpenStrokes,
+        drawn: &impl Drawn,
+    ) -> Result<PreviewStats, SculptError> {
+        let mut stats = PreviewStats::default();
+        if self.owed == 0 {
             return Ok(stats);
         }
-        // The landing changed the positions, or rings, of the tiles the dabs reach in the index
-        // (their pen-down boxes, which the landing didn't move) and of their neighbours.
-        let queried: BTreeSet<TileKey> = reach.iter().flatten().copied().collect();
-        let queried: Vec<TileKey> = queried.into_iter().collect();
-        let stale = {
-            let (store, _) = strokes.current();
-            store.stale_after(&queried)
-        };
-        let reserved = self.reserved_ops(strokes);
-        let made = match stale {
-            Ok(changed) => {
-                let set: BTreeSet<TileKey> = changed.iter().copied().collect();
-                let finest = self.land_tiles(strokes, changed, drawn, &mut stats);
-                let (mut store, _) = strokes.current();
-                let displays =
-                    self.land_displays(&mut store, &reserved, reach, &set, &[], &mut stats);
-                finest.and(displays)
-            }
-            Err(error) => {
-                self.clear(strokes, &mut stats);
-                let (mut store, _) = strokes.current();
-                let empty = BTreeSet::new();
-                let _released =
-                    self.land_displays(&mut store, &reserved, reach, &empty, &[], &mut stats);
-                Err(error.into())
-            }
-        };
+        let made = self.settle_now(strokes, drawn, &mut stats);
         let touched = std::mem::take(&mut self.touched);
         let seamed = self.stitch(strokes, touched, &mut stats);
         let made = made.and(seamed);
@@ -2411,7 +2669,92 @@ impl Preview {
         Ok(stats)
     }
 
+    /// Takes in the landings owed before a call makes a preview from the store's tiles
+    /// ([`Preview::land_later`]): as [`Preview::settle_now`], looking at no tile that has no
+    /// preview. A renderer that wants one of those asks for it ([`Preview::make_waiting`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`].
+    fn settle_first<S: OpenStrokes>(
+        &mut self,
+        strokes: &mut S,
+        stats: &mut PreviewStats,
+    ) -> Result<(), SculptError> {
+        if self.owed == 0 {
+            return Ok(());
+        }
+        // The call's count of dabs stays its own: those it shows, not those taken in.
+        let dabs = stats.dabs;
+        let settled = self.settle_now(strokes, &|_: &TileKey| false, stats);
+        stats.dabs = dabs;
+        settled
+    }
+
+    /// The landings owed, taken in ([`Preview::settle`]): the dabs leave those shown, and the
+    /// finest and display previews their landing changed under are made again. The seams and
+    /// the epoch are the caller's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`].
+    fn settle_now<S: OpenStrokes>(
+        &mut self,
+        strokes: &mut S,
+        drawn: &impl Drawn,
+        stats: &mut PreviewStats,
+    ) -> Result<(), SculptError> {
+        let count = std::mem::take(&mut self.owed).min(self.shown.len());
+        self.fruitless.clear();
+        // The stroke whose dabs these all are, if it keeps some shown: its previews stand where
+        // the landing changed nothing under them.
+        let front = self.segments.front();
+        let sole = front
+            .filter(|front| count < front.dabs && self.stands())
+            .map(|front| front.op);
+        let landed: Vec<Imprint> = self.shown.drain(..count).collect();
+        self.landed = self.number_of(landed.len());
+        let reach: Vec<Vec<TileKey>> = self.reach.drain(..count.min(self.reach.len())).collect();
+        for gone in self.pop_segments(count) {
+            self.found.remove(&gone);
+        }
+        stats.dabs += landed.len();
+        if landed.is_empty() {
+            return Ok(());
+        }
+        // The landing changed the positions, or rings, of the tiles the dabs reach in the index
+        // (their pen-down boxes, which the landing didn't move) and of their neighbours.
+        let queried: BTreeSet<TileKey> = reach.iter().flatten().copied().collect();
+        let queried: Vec<TileKey> = queried.into_iter().collect();
+        let stale = {
+            let (store, _) = strokes.current();
+            store.stale_after(&queried)
+        };
+        let reserved = self.reserved_ops(strokes);
+        match stale {
+            Ok(changed) => {
+                let set: BTreeSet<TileKey> = changed.iter().copied().collect();
+                let finest = self.land_tiles(strokes, changed, (&landed, sole), drawn, stats);
+                let (mut store, _) = strokes.current();
+                let displays = self.land_displays(&mut store, &reserved, reach, &set, &[], stats);
+                finest.and(displays)
+            }
+            Err(error) => {
+                self.clear(strokes, stats);
+                let (mut store, _) = strokes.current();
+                let empty = BTreeSet::new();
+                let _released =
+                    self.land_displays(&mut store, &reserved, reach, &empty, &[], stats);
+                Err(error.into())
+            }
+        }
+    }
+
     /// The tiles of a landing that changed `changed` made again (see [`Preview::land`]).
+    ///
+    /// `landed` are the dabs landed, and `sole` the stroke whose dabs they all are, if it keeps
+    /// dabs shown: its previews are made again from what they are ([`Preview::stand`]), and the
+    /// tiles it found untouched stay so, neither gathered (see "Landing" in the module notes).
     ///
     /// # Errors
     ///
@@ -2420,6 +2763,7 @@ impl Preview {
         &mut self,
         strokes: &mut S,
         changed: Vec<TileKey>,
+        (landed, sole): (&[Imprint], Option<Tag>),
         drawn: &impl Drawn,
         stats: &mut PreviewStats,
     ) -> Result<(), SculptError> {
@@ -2430,22 +2774,48 @@ impl Preview {
         }
         let ops: BTreeSet<Tag> = self.segments.iter().map(|segment| segment.op).collect();
         let reserved = self.reserved_ops(strokes);
+        // The landing stroke, if what it shows can be told without gathering: its op begun, and
+        // a tile no later stroke's dabs found, which a remake would try for that stroke first.
+        let sole = sole.filter(|op| !reserved.contains(op));
+        let settled = |preview: &Self, key: &TileKey, of: Tag| {
+            let found = |op: &Tag| {
+                let tiles = preview.found.get(op);
+                tiles.is_some_and(|tiles| tiles.contains(key))
+            };
+            sole == Some(of) && !reserved.iter().any(found)
+        };
         let mut again: BTreeSet<TileKey> = BTreeSet::new();
+        let mut standing: Vec<TileKey> = Vec::new();
         let mut unpreviewed: Vec<TileKey> = Vec::new();
+        // The tiles the landing stroke looked at and moved nothing of: none of its dabs still
+        // shown moves them either (they are among those it tried), whatever the store did.
+        let mut untouched: BTreeMap<TileKey, Reached> = BTreeMap::new();
         for key in changed {
-            match self.reached.get(&key).map(|reached| reached.showing) {
+            let was = self.reached.get(&key).copied();
+            match was.map(|reached| (reached, reached.showing)) {
                 // Over the futures, which the landing didn't move.
-                Some(Showing::Of(op)) if reserved.contains(&op) => {}
-                Some(Showing::Of(_)) => {
-                    again.insert(key);
+                Some((_, Showing::Of(op))) if reserved.contains(&op) => {}
+                Some((_, Showing::Of(op))) => {
+                    let kept = self.kept.get(&key).is_some_and(|kept| kept.op == op);
+                    if kept && settled(self, &key, op) {
+                        standing.push(key);
+                    } else {
+                        again.insert(key);
+                    }
                 }
-                Some(Showing::Untouched) => {
+                Some((reached, Showing::Untouched)) => {
                     // Untouched, and the store moved it: looked at again below.
                     self.reached.remove(&key);
+                    if settled(self, &key, reached.looked) {
+                        untouched.insert(key, reached);
+                    }
                     unpreviewed.push(key);
                 }
                 None => unpreviewed.push(key),
             }
+        }
+        if let Some(op) = sole {
+            again.extend(self.stand(strokes, op, &standing, landed, stats));
         }
         // Shown by a stroke none of whose dabs are shown any more: made again too.
         let orphans = self.reached.iter().filter(
@@ -2477,8 +2847,149 @@ impl Preview {
                 });
             within.collect()
         };
-        again.extend(within);
+        for key in within {
+            // Looked at again, it would be found untouched as it was: kept so, not gathered.
+            match untouched.remove(&key) {
+                Some(was) => {
+                    self.reached.insert(key, was);
+                }
+                None => {
+                    again.insert(key);
+                }
+            }
+        }
         self.remake(strokes, &again, stats)
+    }
+
+    /// Makes the previews of `keys`, stroke `op`'s, again after its dabs `landed` landed, each
+    /// from what it is (the `standing` module): the store's tile gathered and compared with the
+    /// block the preview was made from, the points the landing changed made again by the dabs
+    /// still shown, the others left. Bit for bit what [`Preview::remake`] gives, of which this
+    /// is the part a landing does to a preview that stays its stroke's:
+    ///
+    /// - a preview no dab still shown moves is cleared, the store's tile showing;
+    /// - one that comes out as the store holds it is put back, not handed over again;
+    /// - any other is set, and stitched with the call's other tiles.
+    ///
+    /// The caller has checked that each is shown by `op`, its op begun, with something kept of
+    /// it ([`Kept`]), and found by no reserved stroke's dabs. Returns the tiles it couldn't make
+    /// so, left as they were for [`Preview::remake`]: one whose preview, pen-down block or
+    /// places are missing, whose blocks don't match, that can't be gathered, or whose preview
+    /// the store refused back (never, for a tile it held one of): nothing is kept of that one,
+    /// so the remake gathers it afresh or clears it, and nothing stale is left standing.
+    fn stand<S: OpenStrokes>(
+        &mut self,
+        strokes: &mut S,
+        op: Tag,
+        keys: &[TileKey],
+        landed: &[Imprint],
+        stats: &mut PreviewStats,
+    ) -> Vec<TileKey> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let shown = self.segment_dabs(op);
+        let first_shown = self.landed;
+        let Ok((mut store, _)) = open(strokes, op) else {
+            return keys.to_vec();
+        };
+        let Ok(blocks) = gather_now(&mut store, keys) else {
+            return keys.to_vec();
+        };
+        let mut left: Vec<TileKey> = Vec::new();
+        let mut standing: Vec<Standing<'_>> = Vec::with_capacity(keys.len());
+        let mut lasts: Vec<u64> = Vec::with_capacity(keys.len());
+        for (&key, now) in keys.iter().zip(blocks) {
+            // A preview drawing another's bits needs its places to tell where.
+            let drawn_as = match self.finest_subs.get(&key) {
+                None => Some(None),
+                Some(places) => {
+                    let shared = self.finest_places.get(&key).and_then(Option::as_ref);
+                    shared.map(|shared| Some((&shared.block, places.as_slice())))
+                }
+            };
+            let held = store.preview(&key).is_some() && self.kept.contains_key(&key);
+            let (Some(drawn_as), true) = (drawn_as, held) else {
+                left.push(key);
+                continue;
+            };
+            let Some(pen_down) = store.take_preview_pen_down(&key) else {
+                left.push(key);
+                continue;
+            };
+            let parts = store.take_preview(&key).zip(self.kept.remove(&key));
+            let Some((block, kept)) = parts else {
+                // Never: both were there a line ago.
+                store.keep_preview_pen_down(key, pen_down);
+                left.push(key);
+                continue;
+            };
+            self.kept_bytes = self.kept_bytes.saturating_sub(kept.bytes);
+            lasts.push(kept.last);
+            standing.push(Standing {
+                key,
+                block,
+                now,
+                base: kept.base,
+                pen_down,
+                drawn_as,
+                outcome: Outcome::Unsettled,
+            });
+        }
+        store.par_map_mut(&mut standing, |tile| tile.settle(landed, &shown));
+        stats.gathered += standing.len();
+        let mut settled: Vec<(TileKey, Kept)> = Vec::new();
+        for (tile, last) in standing.into_iter().zip(lasts) {
+            let key = tile.key;
+            let moved = last >= first_shown;
+            // A preview the store refuses back is gone: the tile is left for the remake, with
+            // nothing kept of it, which gathers it afresh or clears it.
+            match tile.outcome {
+                Outcome::Unsettled | Outcome::Unmatched => {
+                    // As it was, for the remake.
+                    store.keep_preview_pen_down(key, tile.pen_down);
+                    if store.put_back_preview(key, tile.block).is_ok() {
+                        settled.push((key, Kept::new(op, tile.base, last)));
+                    }
+                    left.push(key);
+                }
+                Outcome::Same | Outcome::Changed if !moved => {
+                    // Moved by no dab still shown: the store's tile shows.
+                    store.clear_preview(&key);
+                    stats.tiles_cleared += 1;
+                    self.touched.push(key);
+                    if let Some(reached) = self.reached.get_mut(&key) {
+                        reached.showing = Showing::Untouched;
+                        if reached.looked <= op {
+                            reached.looked = op;
+                            reached.bounds = bounds_of(&tile.pen_down);
+                        }
+                    }
+                }
+                Outcome::Same => {
+                    store.keep_preview_pen_down(key, tile.pen_down);
+                    if store.put_back_preview(key, tile.block).is_ok() {
+                        settled.push((key, Kept::new(op, Some(tile.now), last)));
+                    } else {
+                        left.push(key);
+                    }
+                }
+                Outcome::Changed => {
+                    store.keep_preview_pen_down(key, tile.pen_down);
+                    if store.set_preview(key, tile.block).is_ok() {
+                        stats.tiles_set += 1;
+                        self.touched.push(key);
+                        settled.push((key, Kept::new(op, Some(tile.now), last)));
+                    } else {
+                        left.push(key);
+                    }
+                }
+            }
+        }
+        for (key, kept) in settled {
+            self.keep_base(key, kept);
+        }
+        left
     }
 
     /// Makes every previewed tile again over the store's tiles as they are now, by the dabs
@@ -2507,6 +3018,8 @@ impl Preview {
         strokes: &mut impl OpenStrokes,
     ) -> Result<PreviewStats, SculptError> {
         let mut stats = PreviewStats::default();
+        // The dabs owed leave those shown, and their holds go; everything is made again below.
+        let settled = self.settle_first(strokes, &mut stats);
         let previewed = self
             .reached
             .iter()
@@ -2521,7 +3034,8 @@ impl Preview {
                 again.extend(index.query_sphere(centre(dab), reach(dab)));
             }
         }
-        let mut made = self.remake(strokes, &again, &mut stats);
+        let finest = self.remake(strokes, &again, &mut stats);
+        let mut made = settled.and(finest);
         // The display previews, made again over the store as the failure left it, each for the
         // stroke it showed.
         let displays = std::mem::take(&mut self.displays).into_iter();
@@ -2572,6 +3086,8 @@ impl Preview {
                 reached.showing = Showing::Untouched;
                 dropping.entry(op).or_default().push(*key);
             }
+            // Gathered afresh below: what was kept of the old preview goes with it.
+            drop(self.forget_base(key));
         }
         drop_blocks(strokes, dropping);
         let ops: Vec<Tag> = self
@@ -2596,6 +3112,7 @@ impl Preview {
             }
             trying.sort_unstable();
             let dabs = self.segment_dabs(op);
+            let first = self.number_of(self.segment_start(op));
             let Ok((mut store, _)) = open(strokes, op) else {
                 left.extend(trying);
                 continue;
@@ -2615,7 +3132,7 @@ impl Preview {
             for tile in &mut moving {
                 tile.previewed = previewed.contains(&tile.key);
             }
-            store.par_map_mut(&mut moving, |tile| tile.move_by_every(&dabs));
+            store.par_map_mut(&mut moving, |tile| tile.move_by_every(&dabs, first));
             // The oldest stroke's are kept whatever their fate; a later one's only if it moves
             // them, the others going on to the strokes before it.
             let (kept, unmoved): (Vec<Moving>, Vec<Moving>) = if n + 1 == ops.len() {
@@ -2645,6 +3162,7 @@ impl Preview {
     /// that can't tell which tiles it changed, or one that leaves no dab shown. The next dab
     /// shown gathers afresh.
     fn clear<S: OpenStrokes>(&mut self, strokes: &mut S, stats: &mut PreviewStats) {
+        self.forget_bases();
         let mut dropping: BTreeMap<Tag, Vec<TileKey>> = BTreeMap::new();
         {
             let (mut store, _) = strokes.current();
@@ -2661,6 +3179,7 @@ impl Preview {
 
     /// [`Preview::clear`] as the last stroke ends: the current stroke's set is the only one left.
     fn clear_current(&mut self, store: &mut TileStore, stats: &mut PreviewStats) {
+        self.forget_bases();
         for (key, reached) in std::mem::take(&mut self.reached) {
             if let Showing::Of(_) = reached.showing {
                 store.clear_preview(&key);
@@ -2706,6 +3225,7 @@ impl Preview {
                 _ => (op, tile.bounds),
             };
             if tile.fate == Fate::Lost {
+                drop(self.forget_base(&tile.key));
                 self.reached.remove(&tile.key);
                 store.clear_preview(&tile.key);
                 store.drop_preview_pen_down(&tile.key);
@@ -2721,6 +3241,20 @@ impl Preview {
                     Showing::Of(op)
                 }
                 Fate::Moved => {
+                    // What a landing makes it again from: the store's block it was gathered
+                    // from, or, for the stroke's own preview moved on, what is kept already;
+                    // one drawn from a pen-down block, or taken over, has none.
+                    let last = tile.last.unwrap_or(0);
+                    match (tile.base, self.kept.get_mut(&tile.key)) {
+                        (Keeping::PenDown, _) => {
+                            self.keep_base(tile.key, Kept::new(op, None, last));
+                        }
+                        (Keeping::Copy(base), _) => {
+                            self.keep_base(tile.key, Kept::new(op, Some(base), last));
+                        }
+                        (Keeping::Nothing, Some(kept)) if kept.op == op => kept.last = last,
+                        (Keeping::Nothing, _) => drop(self.forget_base(&tile.key)),
+                    }
                     store.keep_preview_pen_down(tile.key, tile.pen_down);
                     store.set_preview(tile.key, tile.block)?;
                     stats.tiles_set += 1;
@@ -2736,6 +3270,7 @@ impl Preview {
                     } else {
                         // Moved by no dab shown: the store's tile shows (a preview taken is
                         // cleared).
+                        drop(self.forget_base(&tile.key));
                         store.drop_preview_pen_down(&tile.key);
                         store.clear_preview(&tile.key);
                         if tile.previewed {
@@ -2837,11 +3372,39 @@ fn gather(store: &mut TileStore, keys: &[TileKey], base: Base) -> Result<Vec<Mov
                     None => store.positions_with_ring(key)?,
                 },
             };
+            // Kept for the landings to come, if drawn from the store: its own copy only where
+            // the pen-down block isn't the same bits.
+            let kept = match (base, &at_pen_down) {
+                (Base::PenDown, _) => Keeping::Nothing,
+                (Base::Store, None) => Keeping::PenDown,
+                (Base::Store, Some(_)) => Keeping::Copy(block.clone()),
+            };
             let at_pen_down = at_pen_down.unwrap_or_else(|| block.clone());
-            Ok(Moving::of_store(key, block, at_pen_down))
+            Ok(Moving::of_store(key, block, at_pen_down, kept))
         })
         .collect::<Result<Vec<Moving>, CacheError>>()
         .map_err(SculptError::from)
+}
+
+/// The store's blocks of tiles `keys` as they are now, each gathered with its ring: what
+/// [`gather`] moves for a preview drawn from the store, without the pen-down blocks.
+///
+/// # Errors
+///
+/// [`CacheError`] if a tile can't be evaluated or gathered.
+fn gather_now(store: &mut TileStore, keys: &[TileKey]) -> Result<Vec<GatheredBlock>, CacheError> {
+    let mut inputs: BTreeSet<TileKey> = BTreeSet::new();
+    for key in keys {
+        inputs.extend(store.normal_inputs(key)?.iter().copied());
+    }
+    let inputs: Vec<TileKey> = inputs.into_iter().collect();
+    store.evaluate_many(&inputs, Evaluation::Positions)?;
+    let cached = store.cached_positions_with_ring_many(keys)?;
+    let blocks = keys.iter().zip(cached).map(|(&key, cached)| match cached {
+        Some(block) => Ok(block),
+        None => store.positions_with_ring(key),
+    });
+    blocks.collect()
 }
 
 /// Moves every point of `block` within `dab`'s radius at pen-down by the draw action's move.
