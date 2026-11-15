@@ -349,6 +349,28 @@ impl TileStore {
         self.pools_budget().saturating_mul(OPEN_STROKES_SHARE)
     }
 
+    /// The box of the future installed as tile `key`'s pen-down shape for reserved op `reserved`
+    /// ([`TileStore::install_pen_down_of`]): where the op's reads find the tile, exactly, whether
+    /// or not its shapes are being read. `None` if no future of the tile is installed for it (or
+    /// one with no finite position), or `reserved` isn't reserved on this store.
+    ///
+    /// The spatial index's box of the tile holds this box and more (the tile as stored, the
+    /// other open strokes' shapes): a reader asking whether a read of the op's reaches the tile
+    /// asks this one.
+    #[must_use]
+    pub fn installed_bounds_of(&self, reserved: &ReservedOp, key: &TileKey) -> Option<Aabb> {
+        let op = reserved.op();
+        if reserved.store() != self.id() || !self.reserved.holds(op) {
+            return None;
+        }
+        let set = if self.reserved.reading == Some(op) {
+            &self.pen_down
+        } else {
+            self.reserved.sets.get(&op)?
+        };
+        set.shapes.get(key).and_then(PenDownShape::bounds)
+    }
+
     /// The union of the boxes of every pen-down shape of tile `key` the open strokes keep: the
     /// current stroke's and every reserved op's, whichever is being read. What the spatial
     /// index's box of the tile holds besides the tile, so each op's raycasts find it at its
