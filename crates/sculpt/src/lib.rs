@@ -50,7 +50,7 @@ mod surface;
 #[expect(clippy::missing_panics_doc, reason = "tests panic to fail")]
 mod testing;
 
-pub use action::{Span, add_span, dab_span};
+pub use action::{Span, add_span, dab_span, dab_span_along};
 pub use apply::{ApplyStats, PhaseTimes, SculptError, apply_dabs};
 pub use draw::{DrawParams, DrawParamsError, StepStats, draw_step};
 pub use footprint::radius_covering;

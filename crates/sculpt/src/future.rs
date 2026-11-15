@@ -339,6 +339,13 @@ impl PenDownTiles {
     pub fn keys(&self) -> impl Iterator<Item = &TileKey> {
         self.tiles.keys()
     }
+
+    /// The box of tile `key`'s positions at the pen-down, where the stroke's dabs weigh its
+    /// vertices; `None` for a tile not held, or one with no finite position.
+    #[must_use]
+    pub fn bounds(&self, key: &TileKey) -> Option<Aabb> {
+        self.tiles.get(key).and_then(|tile| tile.bounds)
+    }
 }
 
 /// One open stroke's dabs not landed yet, with the tiles each touches and edits at its pen-down.
@@ -806,6 +813,24 @@ impl<'a> Futures<'a> {
         keys: &[TileKey],
     ) -> Vec<Result<Future, SculptError>> {
         self.made_of(store, keys, |(future, _)| future)
+    }
+
+    /// [`Futures::futures_of`], each future with the positions it leaves its tile at, row-major
+    /// (what its box is of, [`Future::bounds`]); `None` for a tile no dab of the chain touches,
+    /// which is never predicted.
+    ///
+    /// For a caller that looks at where the surface the chain leaves lies before any stroke
+    /// reads it: a pen hovering over strokes still landing, whose `Down` would hit it there.
+    ///
+    /// # Errors
+    ///
+    /// Each tile's own, as [`Futures::future_of`].
+    pub fn futures_with_positions_of(
+        &self,
+        store: &mut TileStore,
+        keys: &[TileKey],
+    ) -> Vec<Result<Made, SculptError>> {
+        self.made_of(store, keys, |made| made)
     }
 
     /// [`Futures::futures_of`], each future as `keep` keeps it: a future a dab touches is made
