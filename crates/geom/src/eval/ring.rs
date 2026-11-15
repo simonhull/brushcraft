@@ -126,16 +126,7 @@ impl GatheredBlock {
         reference: &Self,
         mut f: impl FnMut(Vec3, Vec3) -> Vec3,
     ) -> bool {
-        let same_rings = self
-            .corners
-            .iter()
-            .zip(&reference.corners)
-            .all(|(own, other)| match (own, other) {
-                (Some(own), Some(other)) => own.ring.valence() == other.ring.valence(),
-                (None, None) => true,
-                _ => false,
-            });
-        if self.region != reference.region || !same_rings {
+        if !self.same_slots(reference) {
             return false;
         }
         let finite = |v: &Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
@@ -156,6 +147,38 @@ impl GatheredBlock {
             }
         }
         true
+    }
+
+    /// Whether `other` holds its points in this block's slots: gathered over the same region,
+    /// with base-vertex rings of the same valences at the same corners. [`GatheredBlock::points`]
+    /// of two such blocks walk the same vertices in step.
+    #[must_use]
+    pub fn same_slots(&self, other: &Self) -> bool {
+        let mut rings = self.corners.iter().zip(&other.corners);
+        self.region == other.region
+            && rings.all(|(own, theirs)| match (own, theirs) {
+                (Some(own), Some(theirs)) => own.ring.valence() == theirs.ring.valence(),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+
+    /// Every point the block holds, slot by slot, in the order
+    /// [`GatheredBlock::displace_along`] visits them: its positions with the ring, row-major
+    /// (NaN where there is no vertex), then each base-vertex ring's centre, edge neighbours and
+    /// diagonal neighbours, corner by corner.
+    pub fn points(&self) -> impl Iterator<Item = &Vec3> {
+        let rings = self.corners.iter().flatten();
+        let ring_points = rings.flat_map(|ring| ring.ring.points());
+        self.padded.as_slice().iter().chain(ring_points)
+    }
+
+    /// [`GatheredBlock::points`], writable: for a caller that moves some of them by a rule of
+    /// its own, in step with other blocks of the same slots ([`GatheredBlock::same_slots`]).
+    pub fn points_mut(&mut self) -> impl Iterator<Item = &mut Vec3> {
+        let rings = self.corners.iter_mut().flatten();
+        let ring_points = rings.flat_map(|ring| ring.ring.points_mut());
+        self.padded.as_mut_slice().iter_mut().chain(ring_points)
     }
 
     /// The ring of the base vertex at block corner `c` (`0..4`: `(0, 0)`, `(q, 0)`, `(q, q)`,
