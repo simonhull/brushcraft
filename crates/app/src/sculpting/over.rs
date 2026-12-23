@@ -32,10 +32,12 @@ pub(super) struct Reach {
     /// a vertex at most its strength a dab.
     pub(super) strength: f64,
     /// How far they can move one of its vertices together along each axis, the least (at most 0)
-    /// and the most (at least 0): each dab's span, its action's ([`sculpt::dab_span`]), summed
-    /// over every dab that ever counted here. Draw moves a vertex along its dab's normal, one
-    /// way, so a stroke raising a ridge moves its tiles outward and hardly sideways: their boxes
-    /// grow that way alone, and a read beside the ridge needs none of them.
+    /// and the most (at least 0): each dab's span, its action's ([`sculpt::dab_span`]; of what
+    /// the dab gives a vertex of this tile, where its box at the pen-down is known:
+    /// [`Reach::count_within`]), summed over every dab that ever counted here. Draw moves a
+    /// vertex along its dab's normal, one way, so a stroke raising a ridge moves its tiles
+    /// outward and hardly sideways: their boxes grow that way alone, and a read beside the ridge
+    /// needs none of them.
     pub(super) span: sculpt::Span,
     /// How far they can move one of its vertices together, measured along each of
     /// [`DIAGONALS`]: the least (at most 0) and the most (at least 0), each dab's

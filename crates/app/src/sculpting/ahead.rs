@@ -18,8 +18,8 @@ use store::{OpId, TileStore};
 use stroke::{DVec3, Dab, Projector, REACH_RADII, Radius, Ray, ScreenPoint, SizeMode};
 
 use super::over::{
-    FUTURES_TIME, Installing, Moves, Read, box_distance_squared, chain_of, install_in_time, needed,
-    needed_past, ray_meets_box, rounded_up, widened,
+    DisplayReads, FUTURES_TIME, Moves, Read, box_distance_squared, chain_of, display_reads,
+    install_in_time, needed, needed_past, ray_meets_box, rounded_up, widened,
 };
 use super::{AHEAD_DABS, CATCH_UP_STARVED, Pending, Scene, Sculpting, StrokeOp, ViewProjector};
 use crate::camera::Pixel;
@@ -157,6 +157,14 @@ pub(super) struct Ahead {
     /// They are let go for another place, if nothing there could read them
     /// ([`Sculpting::list_about`]).
     pub(super) made_here: BTreeSet<TileKey>,
+    /// Per display tile, the tiles the strokes still change that a later stroke's display
+    /// preview of it reads ([`display_reads`]), once a list has asked for them
+    /// ([`Sculpting::under_displays`]): made once for the strokes the futures are of, which only
+    /// land on from there (a tile landed is passed over as the list is made).
+    pub(super) under: Option<DisplayReads>,
+    /// How many of `listed`, from its first, a `Down`'s own reads are: those after them are
+    /// what only its first dabs' display previews read.
+    pub(super) own: usize,
     /// How far the list for `target` has got.
     pub(super) listing: Listing,
     /// When the list for `target` was last made whole ([`Sculpting::list_about`]), and how many
@@ -390,7 +398,8 @@ impl Sculpting {
     ///
     /// Each part is listed with the futures made so far at hand, so a tile whose future is made
     /// is asked for by where it is, not by where it might have gone, and the nearest the hit
-    /// come first ([`Sculpting::nearest_first`]).
+    /// come first ([`Sculpting::nearest_first`]). After the stroke's own reads come those only
+    /// the display previews of its first dabs make ([`Sculpting::under_displays`]).
     ///
     /// The list is a guess about what to make, never about what is right: a `Down` reads what
     /// it reads, takes what is made ahead only by the rule of [`Ahead::of`], and makes what it
@@ -512,8 +521,49 @@ impl Sculpting {
         todo
     }
 
+    /// The tiles the strokes under way still change that only the display previews of a stroke
+    /// begun at `aim`'s hit read: those under the display tiles drawn above the tiles its first
+    /// dab's sphere reads, and around them ([`display_reads`], kept until the futures made ahead
+    /// are let go). None for a brush that shows no dab ahead, or with no hit to go by.
+    ///
+    /// A stroke's dabs are shown without them (a display preview whose futures aren't in stays
+    /// the earlier stroke's until a `prepare` has made it this stroke's): but each is a workers'
+    /// batch of futures that some `prepare` between the pen's frames then makes, and holds the
+    /// frame after for. Made ahead, they go in as the dabs are shown.
+    fn under_displays(&mut self, scene: &mut Scene<'_>, aim: &Aim) -> BTreeSet<TileKey> {
+        let showing = self.preview.is_some();
+        let Some(depth) = aim.hit.or(aim.as_stored).filter(|_| showing) else {
+            return BTreeSet::new();
+        };
+        let drawn = scene.drawn;
+        let (store, index) = (&*scene.project.store(), &*scene.index);
+        let center = aim.pen.at(depth);
+        let radius = (1.0 + DOWN_RADII) * aim.frozen(depth);
+        let dab = Read::Ball {
+            center,
+            radius: rounded_up(center, radius),
+        };
+        let made = self.ahead.of(store, &self.strokes);
+        let reached = needed(store, index, &self.strokes, &[dab], made).unwrap_or_default();
+        let above = reached.iter().flat_map(sculpt::display_ancestors);
+        let displays: BTreeSet<TileKey> = above.filter(|display| drawn.draws(display)).collect();
+        if displays.is_empty() {
+            return BTreeSet::new();
+        }
+        let strokes = &self.strokes;
+        let under = self
+            .ahead
+            .under
+            .get_or_insert_with(|| display_reads(store, strokes));
+        let moves = Moves::of(strokes);
+        let read = displays.iter().filter_map(|display| under.get(display));
+        let still = read.flatten().filter(|key| moves.changed(key));
+        still.copied().collect()
+    }
+
     /// The second part of a hover's list ([`Listing::About`]), which makes it whole: the tiles
-    /// `aim`'s rays and a stroke begun at its hit read, the nearest the hit first, those whose
+    /// `aim`'s rays and a stroke begun at its hit read, the nearest the hit first, then those
+    /// only its first dabs' display previews read ([`Sculpting::under_displays`]); those whose
     /// futures aren't made to make.
     ///
     /// At most [`AHEAD_MOST`] futures are kept, and none is let go while half that are: a pen
@@ -538,10 +588,17 @@ impl Sculpting {
             let bound = needed(store, index, &self.strokes, &reads, None);
             (wanted, bound)
         };
-        let (Ok(wanted), Ok(bound)) = (wanted, bound) else {
+        let (Ok(wanted), Ok(mut bound)) = (wanted, bound) else {
             return;
         };
-        let nearest = self.nearest_first(scene, aim, wanted);
+        // What the stroke's own reads need first, the nearest its hit first; then what only
+        // the display previews of its first dabs read, the nearest first too.
+        let shown = self.under_displays(scene, aim);
+        let beyond: BTreeSet<TileKey> = shown.difference(&wanted).copied().collect();
+        let mut nearest = self.nearest_first(scene, aim, wanted);
+        let own = nearest.len();
+        nearest.extend(self.nearest_first(scene, aim, beyond));
+        bound.extend(shown);
         let ahead = &mut self.ahead;
         if ahead.tiles.len() > AHEAD_MOST / 2 {
             let near = |key: &TileKey| bound.contains(key) || ahead.made_here.contains(key);
@@ -554,10 +611,9 @@ impl Sculpting {
             .filter(|key| !ahead.tiles.contains_key(key) && !ahead.unmade.contains(key));
         let mut todo: Vec<TileKey> = lacking.take(room).copied().collect();
         todo.reverse();
-        let listed: Vec<TileKey> = nearest
-            .into_iter()
-            .filter(|key| ahead.tiles.contains_key(key) || todo.contains(key))
-            .collect();
+        let kept = |key: &TileKey| ahead.tiles.contains_key(key) || todo.contains(key);
+        ahead.own = nearest.iter().take(own).filter(|key| kept(key)).count();
+        let listed: Vec<TileKey> = nearest.into_iter().filter(kept).collect();
         ahead.todo = todo;
         let landed = self.landed();
         self.ahead.listed_at = Some((Instant::now(), landed));
@@ -706,9 +762,6 @@ impl Sculpting {
             return;
         };
         let missing: Vec<TileKey> = wanted.difference(installed).copied().collect();
-        // Its own time, whatever the previews' futures took of the call's: these are the ones
-        // the pen's next sample reads, on its path if they aren't in.
-        let mut installing = Installing::new();
         install_in_time(
             scene.project,
             scene.index,
@@ -716,7 +769,7 @@ impl Sculpting {
             earlier,
             (token, installed),
             &missing,
-            &mut installing,
+            &mut self.installing,
         );
     }
 }

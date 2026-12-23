@@ -206,10 +206,12 @@ fn the_futures_listed_under_a_hover_hold_what_a_down_there_reads() {
 #[test]
 fn on_finer_tiles_a_down_after_a_hover_makes_no_future() {
     // The stroke changes over a hundred tiles; a `Down` with a small brush reads a few tens of
-    // them, where the stroke left them. The hover makes those, and at most half as many again
-    // (what it can't tell is out of the way before its future is made): neither the `Down`'s
-    // routing nor its first drag makes one. The drag is a quarter of a radius on, as far as a
-    // hover's list allows a `Down` to stray.
+    // them, where the stroke left them. The hover lists those first, and at most half as many
+    // again (what it can't tell is out of the way before its future is made); then what only
+    // the display previews of its first dabs read (here every display tile is drawn, the
+    // coarsest too, so that is the rest). Neither the `Down`'s routing nor its first drag makes
+    // a future. The drag is a quarter of a radius on, as far as a hover's list allows a `Down`
+    // to stray.
     let earlier = piling();
     let hovers = [(160.0, 105.0), (145.0, 102.5), (178.0, 108.0)];
     for factor in [RAISED, DUG] {
@@ -226,7 +228,8 @@ fn on_finer_tiles_a_down_after_a_hover_makes_no_future() {
                 run.hover(at);
                 let ahead = take_made();
                 assert_eq!(ahead, run.brush.ahead.tiles.len(), "each made once");
-                assert!(ahead < changed, "not every tile it changes: {ahead}");
+                let own = run.brush.ahead.own;
+                assert!(own > 0 && own < changed, "its own, not every tile: {own}");
                 let on = f64::from(radius) * 0.25;
                 let then = (at.0 + on * 0.9, at.1 + on * 0.3);
                 let down = sample(Phase::Down, at, 0.8);
@@ -243,9 +246,9 @@ fn on_finer_tiles_a_down_after_a_hover_makes_no_future() {
                      changed)"
                 );
                 assert!(
-                    2 * ahead <= 3 * installed,
-                    "strength {factor}, radius {radius}, at {at:?}: {ahead} futures made ahead \
-                     for the {installed} it reads"
+                    2 * own <= 3 * installed,
+                    "strength {factor}, radius {radius}, at {at:?}: {own} futures listed for \
+                     its own reads, of which it installed {installed} with its previews'"
                 );
                 run.brush.abandon();
                 run.close();

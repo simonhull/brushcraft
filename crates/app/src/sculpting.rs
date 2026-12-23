@@ -317,9 +317,10 @@
 //!   strokes leave, which a stroke that raised a ridge (or dug) puts brush radii from the surface
 //!   as stored. First the futures along the pen's ray are made; the ray is then cast on their
 //!   shapes, and the tiles within the stroke's reach of that hit are listed, with the radius the
-//!   `Down` would freeze there, the nearest first. The list is made again as the strokes land on
-//!   (what a tile's bound reaches moves with the tile as stored). Nothing of it touches the store's
-//!   state: it reads through the store's caches, as picking does.
+//!   `Down` would freeze there, the nearest first; after them, those only the display previews of
+//!   its first dabs read ([`Sculpting::under_displays`]). The list is made again as the strokes
+//!   land on (what a tile's bound reaches moves with the tile as stored). Nothing of it touches the
+//!   store's state: it reads through the store's caches, as picking does.
 //! - **The seams noted ahead** ([`Sculpting::note_seams_ahead`]): once those futures are made, what
 //!   the first stitch of a stroke begun there looks up of the previews about their tiles (which
 //!   tiles lie around each, and where their vertices lie on the faces' grids:
@@ -333,7 +334,7 @@
 //!   hand going in first: with them in, it often lacks none.
 //! - **Ahead of a drawing pen** over strokes still landing, the futures its next samples read are
 //!   installed between its frames ([`Sculpting::install_ahead`]): its op is reserved, so they go
-//!   straight in, in time of their own, whatever the previews' futures took of the call's.
+//!   straight in.
 //! - **What is left on the pen's path** once warmed: installing each future (its shape's box, then
 //!   its positions, normals and raycast blocks as the stroke first reads them, which only an op's
 //!   own set can hold), and the first frame's previews over them with their seams: choosing, where
