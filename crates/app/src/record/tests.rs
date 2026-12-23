@@ -5,7 +5,7 @@ use super::*;
 use crate::script::Speed;
 
 /// Every field of a frame line, in order: what `brushcraft-bench perf` reads.
-const FRAME_FIELDS: [&str; 87] = [
+const FRAME_FIELDS: [&str; 92] = [
     "bench",
     "result",
     "frame",
@@ -93,6 +93,11 @@ const FRAME_FIELDS: [&str; 87] = [
     "kept_tiles",
     "kept_bytes",
     "kept_beyond_budget",
+    "settles_step",
+    "settle_step_ms",
+    "settles_prepare",
+    "settle_prepare_ms",
+    "settle_reasons",
 ];
 
 /// The names of `line`'s fields, in order.

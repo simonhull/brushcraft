@@ -58,6 +58,9 @@ options:
   --no-gpu-timing  don't time the GPU, even where it can be (with --script)
   --show-bar       with --script, keep a bar up that answers nothing, at full strength under
                    the pen, so the UI draws in every frame: for measuring what it costs
+  --land-at-once   with --script, the previews of a stroke that lands are made again as each
+                   batch lands, not when the brush finds the time: the same picture, for
+                   measuring what taking the landings in later buys and costs
   --offscreen      no window: draw into a texture (needs --frames or --script)
   --restore        with --offscreen, bring back the project's unsaved work as a window does,
                    saying `restored: FILE`; without it an offscreen run never picks up a
@@ -118,6 +121,9 @@ pub(crate) struct Options {
     ///
     /// [`Dialogs::show_test_bar`]: crate::dialogs::Dialogs::show_test_bar
     pub(crate) show_bar: bool,
+    /// Whether a scripted run's brush has its previews take every landing in as its batch
+    /// lands, for measuring against taking them in later (`Sculpting::landing_at_once`).
+    pub(crate) land_at_once: bool,
 }
 
 /// The default finest level: the benchmark project's.
@@ -152,6 +158,7 @@ impl Options {
         let mut offscreen = false;
         let mut restore = false;
         let mut show_bar = false;
+        let mut land_at_once = false;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             if let Some(value) = flag_value(&arg, "--level", &mut args)? {
@@ -191,6 +198,8 @@ impl Options {
                 restore = true;
             } else if arg == "--show-bar" {
                 show_bar = true;
+            } else if arg == "--land-at-once" {
+                land_at_once = true;
             } else if arg.to_str().is_some_and(|a| a.starts_with('-')) {
                 bail!("unknown option {}; {USAGE}", arg.display());
             } else if project.replace(PathBuf::from(arg)).is_some() {
@@ -210,6 +219,10 @@ impl Options {
         );
         let scripted = matches!(run, Run::Script(_));
         check_script_only(scripted, speed.is_some() || path.is_some(), show_bar)?;
+        ensure!(
+            scripted || !land_at_once,
+            "--land-at-once goes with --script: it is for measuring"
+        );
         ensure!(
             record.is_none() || matches!(run, Run::Script(_) | Run::Open),
             "--record goes with --script, or with a window's open run (a live session)"
@@ -233,6 +246,7 @@ impl Options {
             screenshot,
             restore,
             show_bar,
+            land_at_once,
         })
     }
 
@@ -459,6 +473,8 @@ mod tests {
             &["p.bcrf", "--script", "--script-speed", "0"],
             &["p.bcrf", "--script-path", "strokes"],
             &["p.bcrf", "--show-bar"],
+            &["p.bcrf", "--land-at-once"],
+            &["p.bcrf", "--frames", "3", "--land-at-once"],
             &["p.bcrf", "--frames", "3", "--show-bar"],
             &["p.bcrf", "--offscreen", "--frames", "3", "--show-bar"],
             &["p.bcrf", "--script", "--script-path", "orbit"],

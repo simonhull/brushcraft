@@ -26,6 +26,7 @@ fn owner(dir: &TestDir) -> Owner<NoBrush, NoUploads> {
         script: None,
         record: None,
         show_bar: false,
+        land_at_once: false,
     };
     let mut owner =
         Owner::new(project, NoBrush, NoUploads, setup, Instant::now()).with_picker(picker);

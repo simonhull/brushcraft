@@ -68,6 +68,7 @@ fn setup(frames: Option<u64>) -> Setup {
         script: None,
         record: None,
         show_bar: false,
+        land_at_once: false,
     }
 }
 

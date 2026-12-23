@@ -327,6 +327,7 @@ fn the_frame_loop_picks_only_when_the_pointer_or_the_view_changed() {
         script: None,
         record: None,
         show_bar: false,
+        land_at_once: false,
     };
     let mut owner =
         Owner::new(project, NoBrush, NoUploads, setup, Instant::now()).with_picker(picker);

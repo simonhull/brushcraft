@@ -184,6 +184,13 @@ impl PenDownShape {
         &self.corrections
     }
 
+    /// Each interior plane's quantization step at pen-down, `(t, b, n)`: the scales the stroke's
+    /// writes grow from.
+    #[must_use]
+    pub const fn scales(&self) -> [f32; 3] {
+        self.corrections.scales()
+    }
+
     /// The op of the record or write the pen-down corrections are, `None` for a tile that read
     /// as zero (see [`PenDownShape`]'s field).
     pub(crate) const fn op(&self) -> Option<OpId> {

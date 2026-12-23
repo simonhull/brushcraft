@@ -56,8 +56,8 @@ pub use draw::{DrawParams, DrawParamsError, StepStats, draw_step};
 pub use footprint::radius_covering;
 pub use future::{Future, FutureError, Futures, PenDownTiles, StrokeEdits};
 pub use preview::{
-    Drawn, DrawsAll, OpenStrokes, Preview, PreviewStats, WAITING_A_CALL, display_ancestors,
-    rounding_bound,
+    Drawn, DrawsAll, OpenStrokes, Preview, PreviewStats, Settled, Settling, WAITING_A_CALL,
+    display_ancestors, rounding_bound,
 };
 pub use state::Stroke;
 pub use surface::StoreSurface;

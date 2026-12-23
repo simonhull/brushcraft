@@ -88,6 +88,7 @@ fn setup() -> Setup {
         script: None,
         record: None,
         show_bar: false,
+        land_at_once: false,
     }
 }
 

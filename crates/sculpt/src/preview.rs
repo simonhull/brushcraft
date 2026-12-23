@@ -170,6 +170,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use brush::{Imprint, Smoothstep, draw_imprint_vertex};
 use geom::{GatheredBlock, Level, TileKey, Vec3};
@@ -231,6 +232,83 @@ pub struct PreviewStats {
     pub replayed: usize,
 }
 
+/// Which call had the previews take in the landings they owed ([`Preview::land_later`]): what
+/// [`Preview::settled`] counts them by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Settling {
+    /// A landing taken in as it lands ([`Preview::land`]), none owed before it: no landing was
+    /// taken in later here, the count is of landings at once.
+    Landed,
+    /// The caller asked: [`Preview::settle`], or a landing taken in as it lands
+    /// ([`Preview::land`]) with earlier ones owed.
+    Asked,
+    /// A landing noted that left the oldest stroke no dab shown ([`Preview::land_later`]).
+    LastDab,
+    /// Dabs shown of the stroke that lands, whose tiles are gathered from the store's
+    /// ([`Preview::show`]).
+    OwnDabs,
+    /// Dabs applied at once ([`Preview::note_applied`]).
+    Applied,
+    /// A finest preview a renderer waits for ([`Preview::make_waiting`]).
+    Waiting,
+    /// A display preview made over the store's tiles: the landing stroke's, or one made in its
+    /// name until a later stroke's futures are in.
+    Display,
+    /// A preview made again from the store's tile as the later stroke's it met went.
+    Seam,
+    /// Every preview made again ([`Preview::rebase`]).
+    Rebase,
+}
+
+impl Settling {
+    /// Every one, in the order [`Preview::settled`] counts them.
+    pub const ALL: [Self; 9] = [
+        Self::Landed,
+        Self::Asked,
+        Self::LastDab,
+        Self::OwnDabs,
+        Self::Applied,
+        Self::Waiting,
+        Self::Display,
+        Self::Seam,
+        Self::Rebase,
+    ];
+
+    /// Its place in [`Settling::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// A short name for a record or a table.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Landed => "landed",
+            Self::Asked => "asked",
+            Self::LastDab => "last_dab",
+            Self::OwnDabs => "own_dabs",
+            Self::Applied => "applied",
+            Self::Waiting => "waiting",
+            Self::Display => "display",
+            Self::Seam => "seam",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+/// How often the previews took landings in for one reason ([`Settling`]), and what that cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// How many times.
+    pub count: u64,
+    /// The landed dabs taken in, summed.
+    pub dabs: u64,
+    /// The time it took, summed: the previews made again, and for [`Settling::Asked`] and
+    /// [`Settling::LastDab`], whose call is the taking in, their seams stitched too.
+    pub time: Duration,
+}
+
 /// A tile being moved in one call: its block, its pen-down block and box, and whether a dab
 /// shown moved it.
 #[derive(Debug)]
@@ -270,6 +348,20 @@ enum Keeping {
     PenDown,
     /// Its base is the store's tile: the block it was gathered from.
     Copy(GatheredBlock),
+}
+
+/// What a call that makes display previews does about landings owed
+/// ([`Preview::make_displays_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owing {
+    /// It is on the pen's path (a stroke's dabs being shown), where no landing is taken in:
+    /// with any owed it makes no display preview. A tile that has one keeps it, the new dabs
+    /// pending in its bound, and is made the later stroke's off the pen's path
+    /// ([`Preview::take_over_displays`]); one that has none stays wanted, for a renderer to ask
+    /// for ([`Preview::make_waiting`]). Either takes the landings in first.
+    Waits,
+    /// Any owed are taken in before a preview is made (or the caller has taken them in).
+    TakenIn,
 }
 
 /// What a call's dabs make of a tile being moved ([`Moving`]).
@@ -449,6 +541,9 @@ pub struct Preview {
     /// taken in ([`Preview::land_later`], which says what that means and what may go on
     /// meanwhile): every other field is as it was before they landed.
     owed: usize,
+    /// The finest tiles the landings owed reach, each once: what taking them in looks at
+    /// ([`Preview::owed_tiles`]). Empty with none owed.
+    owed_reach: BTreeSet<TileKey>,
     /// Per finest tile previewed over the store's tile, what a landing makes it again from
     /// ([`Kept`], which says when one is valid).
     kept: BTreeMap<TileKey, Kept>,
@@ -459,6 +554,13 @@ pub struct Preview {
     /// ([`Preview::remake_every_landing`]).
     #[cfg(any(test, feature = "test-hooks"))]
     afresh: bool,
+    /// Whether a call on the pen's path makes no display preview whatever is owed
+    /// ([`Preview::wait_as_with_landings_owed`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    waits: bool,
+    /// Per reason ([`Settling::index`]), how often the landings owed were taken in since the
+    /// preview was made, and what that cost ([`Preview::settled`]).
+    settled: [Settled; Settling::ALL.len()],
     /// About the bytes `finest_places`, `border_places` and `neighbours` hold, kept up as they
     /// are noted and let go ([`Preview::seams_counted`] counts them afresh): told to the store
     /// with the display previews' states ([`Preview::note_bytes`]).
@@ -741,6 +843,32 @@ impl Preview {
         self.owed
     }
 
+    /// How many finest tiles the landings owed reach: taking them in gathers each of these and
+    /// the tiles around them and compares them with what the previews were made from, so its
+    /// cost follows this count, not how many dabs are owed or shown (a caller that sizes its
+    /// time by it learns the rest from [`Preview::settled`]). None with nothing owed.
+    #[must_use]
+    pub fn owed_tiles(&self) -> usize {
+        self.owed_reach.len()
+    }
+
+    /// How often the landings owed were taken in since the preview was made, per reason in the
+    /// order of [`Settling::ALL`], and what each cost: for a caller that decides when landings
+    /// are noted and when taken in, to see which calls took them in for it.
+    #[must_use]
+    pub const fn settled(&self) -> &[Settled; Settling::ALL.len()] {
+        &self.settled
+    }
+
+    /// Counts `dabs` landings taken in for `why`, which took since `began`.
+    fn note_settled(&mut self, why: Settling, dabs: usize, began: Instant) {
+        if let Some(tally) = self.settled.get_mut(why.index()) {
+            tally.count += 1;
+            tally.dabs += u64::try_from(dabs).unwrap_or(u64::MAX);
+            tally.time += began.elapsed();
+        }
+    }
+
     /// Shows `dabs` of the store's current stroke, after those shown already: moves the previews
     /// of the finest tiles they reach (gathering those reached first from the store), sets them
     /// in the store and closes their preview epoch.
@@ -844,7 +972,7 @@ impl Preview {
         let base = base_of(strokes, op);
         if base == Base::Store {
             // Its tiles are gathered from the store: as the previews know it.
-            self.settle_first(strokes, stats)?;
+            self.settle_first(strokes, Settling::OwnDabs, stats)?;
         }
         let before = self.shown.len();
         let mut taken = BTreeMap::new();
@@ -1109,6 +1237,28 @@ impl Preview {
         self.afresh = afresh;
     }
 
+    /// Has the calls on the pen's path make no display preview from here on, as they make none
+    /// with landings owed (`Owing::Waits`), or stops that: for a test's oracle that holds
+    /// landed dabs back from the store rather than owing their landings, and so must wait where
+    /// the previews it is compared with do. When a preview is made is not what one shows.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub const fn wait_as_with_landings_owed(&mut self, waits: bool) {
+        self.waits = waits;
+    }
+
+    /// Whether a call on the pen's path makes no display preview now: with landings owed
+    /// (`Owing::Waits`), or as a test asked ([`Preview::wait_as_with_landings_owed`]).
+    const fn waits(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.owed > 0 || self.waits
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            self.owed > 0
+        }
+    }
+
     /// How many finest previews have something kept for a landing to make them again from
     /// (`Kept`), and about the bytes that holds: for tests and measurements.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1223,7 +1373,7 @@ impl Preview {
         if !lost.is_empty() && self.owed > 0 {
             // Made again from the store's tiles: the landings owed are taken in first, and the
             // seams looked at afresh, with the tiles that changed.
-            self.settle_first(strokes, stats)?;
+            self.settle_first(strokes, Settling::Seam, stats)?;
             seeds.append(&mut self.touched);
             return self.stitch(strokes, seeds, stats);
         }
@@ -1493,7 +1643,7 @@ impl Preview {
         let mut stats = PreviewStats::default();
         // The previews take these over the store as it is: so must they know it.
         let owed = self.owed > 0;
-        let settled = self.settle_first(strokes, &mut stats);
+        let settled = self.settle_first(strokes, Settling::Applied, &mut stats);
         let reserved = self.reserved_ops(strokes);
         let (mut store, index) = strokes.current();
         let imprints: Vec<Imprint> = dabs.iter().filter_map(|dab| imprint_of(dab).ok()).collect();
@@ -1707,6 +1857,14 @@ impl Preview {
     /// ([`display::rounding_bound`]), over the tiles a dab of the strokes reaches (the others keep
     /// their stored bits).
     ///
+    /// Each tile's bound grows its scales **as the oldest stroke began** by every dab of the
+    /// strokes that reaches it: the scales of the store's pen-down shape of a tile that stroke
+    /// has written, and of the tile itself until then, which are the same. So a landing
+    /// doesn't change it, and a preview handed over while landings are owed
+    /// ([`Preview::land_later`]) carries the bound it would without them. (From the scales as
+    /// they are, the dabs landed would count twice: in the scales they grew, and in the
+    /// strengths again.)
+    ///
     /// # Errors
     ///
     /// [`SculptError::Cache`] if a correction tile can't be read.
@@ -1717,7 +1875,11 @@ impl Preview {
         let mut most = 0.0_f64;
         for tile in display::finest_under(key, finest) {
             if let Some(&strength) = self.strengths.get(&tile) {
-                let scales = store.correction(tile)?.scales();
+                let began = store.pen_down_shape(&tile).map(store::PenDownShape::scales);
+                let scales = match began {
+                    Some(scales) => scales,
+                    None => store.correction(tile)?.scales(),
+                };
                 most = most.max(rounding_bound(scales, strength));
             }
         }
@@ -1738,6 +1900,7 @@ impl Preview {
         let landed = self.shown.len();
         // Every dab shown goes, landed and not yet taken in or dropped.
         self.owed = 0;
+        self.owed_reach.clear();
         if landed > 0 {
             // Dropped dabs: nothing moves under the previews any more.
             self.shown.clear();
@@ -1871,6 +2034,20 @@ impl Preview {
         let mut made = Ok(());
         let mut left = WAITING_A_CALL;
         let mut attempts = WAITING_TRIES;
+        // One made from the store's tiles (a finest tile's, a display tile's that has no state)
+        // is made over the store as the previews know it: the landings owed are taken in
+        // first, before the tiles wanted are chosen, as taking them in releases tiles.
+        let from_store = self.owed > 0 && {
+            let (store, _) = strokes.current();
+            keys.iter().any(|key| {
+                let stated =
+                    key.channel() == geom::Channel::DISPLAY && self.displays.contains_key(key);
+                !stated && store.preview_wanted(key) && !self.fruitless.contains(key)
+            })
+        };
+        if from_store {
+            made = self.settle_first(strokes, Settling::Waiting, &mut stats);
+        }
         let wanted: Vec<TileKey> = {
             let (store, _) = strokes.current();
             let wanted = keys
@@ -1909,7 +2086,8 @@ impl Preview {
 
     /// Tries to make the previews of `keys`: a display tile with a state has it handed to the
     /// store again (the refresh dropped it while it wasn't held), one without is made, as the
-    /// newest stroke's that reaches it, and a finest tile is gathered.
+    /// newest stroke's that reaches it, and a finest tile is gathered. The caller has taken the
+    /// landings owed in ([`Preview::make_waiting_over`]).
     ///
     /// # Errors
     ///
@@ -1926,10 +2104,6 @@ impl Preview {
         let (known, fresh): (Vec<TileKey>, Vec<TileKey>) = display
             .into_iter()
             .partition(|key| self.displays.contains_key(key));
-        if !finest.is_empty() {
-            // Gathered from the store's tiles: as the previews know it.
-            self.settle_first(strokes, stats)?;
-        }
         let handed = {
             let (mut store, _) = strokes.current();
             self.publish(&mut store, &known, stats)
@@ -1943,7 +2117,7 @@ impl Preview {
         }
         let mut displays = Ok(());
         for (op, owned) in by_owner {
-            let made = self.make_displays_of(strokes, op, &owned, stats);
+            let made = self.make_displays_of(strokes, op, &owned, Owing::TakenIn, stats);
             displays = displays.and(made);
         }
         let again: BTreeSet<TileKey> = finest.into_iter().collect();
@@ -2030,7 +2204,8 @@ impl Preview {
             let changed: Vec<TileKey> = changed.into_iter().collect();
             self.publish(&mut store, &changed, stats)?;
         }
-        let made = self.make_displays_of(strokes, op, &taking, stats);
+        // On the pen's path: with landings owed, none is made here (see `Owing`).
+        let made = self.make_displays_of(strokes, op, &taking, Owing::Waits, stats);
         // The earlier strokes' left as they were: the new dabs pending in their bounds.
         let mut pending: Vec<TileKey> = Vec::new();
         for key in earlier {
@@ -2120,6 +2295,12 @@ impl Preview {
     /// for the oldest stroke, over the store, the later strokes' dabs pending in its bound, until
     /// it can be ([`Preview::take_over_displays`]).
     ///
+    /// **With landings owed** ([`Preview::land_later`]) a display preview can't be made: every
+    /// one reads the store's tiles (its record's bound and the tiles changed since, also where
+    /// it is drawn from a later stroke's futures), and the previews show the store as it was
+    /// before those landings. So, as `owing` says, the landings are taken in first, or nothing
+    /// is made and the tiles keep what they have (see [`Owing`]).
+    ///
     /// # Errors
     ///
     /// [`SculptError::Cache`] if the stroke's shapes or a tile can't be read.
@@ -2128,20 +2309,21 @@ impl Preview {
         strokes: &mut S,
         op: Tag,
         keys: &[TileKey],
+        owing: Owing,
         stats: &mut PreviewStats,
     ) -> Result<(), SculptError> {
         if keys.is_empty() {
             return Ok(());
         }
+        if owing == Owing::Waits && self.waits() {
+            return Ok(());
+        }
         let (now, waiting): (Vec<TileKey>, Vec<TileKey>) = keys
             .iter()
             .partition(|key| ready(strokes, op, &[], &[**key]));
-        // One made over the store's tiles, for this stroke or as the oldest's stand-in, is made
-        // over the store as the previews know it.
-        let over_store = !now.is_empty() && base_of(strokes, op) == Base::Store;
         let unmade = waiting.iter().any(|key| !self.displays.contains_key(key));
-        if over_store || unmade {
-            self.settle_first(strokes, stats)?;
+        if !now.is_empty() || unmade {
+            self.settle_first(strokes, Settling::Display, stats)?;
         }
         let made = if now.is_empty() {
             Ok(())
@@ -2316,7 +2498,7 @@ impl Preview {
             let over: BTreeSet<TileKey> =
                 shown.flat_map(|(key, _)| display_ancestors(key)).collect();
             keys.sort_by_key(|key| (!over.contains(key), std::cmp::Reverse(key.level())));
-            let taken = self.make_displays_of(strokes, op, &keys, &mut stats);
+            let taken = self.make_displays_of(strokes, op, &keys, Owing::TakenIn, &mut stats);
             made = made.and(taken);
         }
         let touched = std::mem::take(&mut self.touched);
@@ -2557,8 +2739,13 @@ impl Preview {
         count: usize,
         drawn: &impl Drawn,
     ) -> Result<PreviewStats, SculptError> {
+        let why = if self.owed == 0 {
+            Settling::Landed
+        } else {
+            Settling::Asked
+        };
         self.owed += count.min(self.shown());
-        self.settle_over(strokes, drawn)
+        self.settle_for(strokes, why, drawn)
     }
 
     /// Notes the oldest `count` dabs shown landed, as [`Preview::land`], and leaves what is
@@ -2615,10 +2802,12 @@ impl Preview {
         drawn: &impl Drawn,
     ) -> Result<PreviewStats, SculptError> {
         let count = count.min(self.shown());
+        let noted = self.reach.range(self.owed..self.owed + count);
+        self.owed_reach.extend(noted.flatten().copied());
         self.owed += count;
         let oldest = self.segments.front().map_or(0, |front| front.dabs);
         if self.owed >= oldest {
-            return self.settle_over(strokes, drawn);
+            return self.settle_for(strokes, Settling::LastDab, drawn);
         }
         Ok(PreviewStats {
             dabs: count,
@@ -2653,10 +2842,25 @@ impl Preview {
         strokes: &mut impl OpenStrokes,
         drawn: &impl Drawn,
     ) -> Result<PreviewStats, SculptError> {
+        self.settle_for(strokes, Settling::Asked, drawn)
+    }
+
+    /// [`Preview::settle_over`], counted as taken in for `why` ([`Preview::settled`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Preview::land`].
+    fn settle_for(
+        &mut self,
+        strokes: &mut impl OpenStrokes,
+        why: Settling,
+        drawn: &impl Drawn,
+    ) -> Result<PreviewStats, SculptError> {
         let mut stats = PreviewStats::default();
         if self.owed == 0 {
             return Ok(stats);
         }
+        let (began, owed) = (Instant::now(), self.owed);
         let made = self.settle_now(strokes, drawn, &mut stats);
         let touched = std::mem::take(&mut self.touched);
         let seamed = self.stitch(strokes, touched, &mut stats);
@@ -2664,6 +2868,7 @@ impl Preview {
         let (mut store, _) = strokes.current();
         self.note_bytes(&mut store);
         let closed = store.close_preview_epoch();
+        self.note_settled(why, owed, began);
         made?;
         closed?;
         Ok(stats)
@@ -2679,15 +2884,18 @@ impl Preview {
     fn settle_first<S: OpenStrokes>(
         &mut self,
         strokes: &mut S,
+        why: Settling,
         stats: &mut PreviewStats,
     ) -> Result<(), SculptError> {
         if self.owed == 0 {
             return Ok(());
         }
+        let (began, owed) = (Instant::now(), self.owed);
         // The call's count of dabs stays its own: those it shows, not those taken in.
         let dabs = stats.dabs;
         let settled = self.settle_now(strokes, &|_: &TileKey| false, stats);
         stats.dabs = dabs;
+        self.note_settled(why, owed, began);
         settled
     }
 
@@ -2705,6 +2913,7 @@ impl Preview {
         stats: &mut PreviewStats,
     ) -> Result<(), SculptError> {
         let count = std::mem::take(&mut self.owed).min(self.shown.len());
+        self.owed_reach.clear();
         self.fruitless.clear();
         // The stroke whose dabs these all are, if it keeps some shown: its previews stand where
         // the landing changed nothing under them.
@@ -3019,7 +3228,7 @@ impl Preview {
     ) -> Result<PreviewStats, SculptError> {
         let mut stats = PreviewStats::default();
         // The dabs owed leave those shown, and their holds go; everything is made again below.
-        let settled = self.settle_first(strokes, &mut stats);
+        let settled = self.settle_first(strokes, Settling::Rebase, &mut stats);
         let previewed = self
             .reached
             .iter()
@@ -3044,7 +3253,7 @@ impl Preview {
             by_op.entry(state.op).or_default().push(key);
         }
         for (op, keys) in by_op {
-            let remade = self.make_displays_of(strokes, op, &keys, &mut stats);
+            let remade = self.make_displays_of(strokes, op, &keys, Owing::TakenIn, &mut stats);
             made = made.and(remade);
         }
         let touched = std::mem::take(&mut self.touched);

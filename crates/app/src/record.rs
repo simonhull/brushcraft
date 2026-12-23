@@ -82,11 +82,17 @@
 //!   time fits), and `stroke_open` (a stroke still open as the brush step ended: the pen down; the
 //!   frames after the last open one until none carries dabs are the queue draining after pen-up),
 //!   and `kept_tiles`, `kept_bytes` and `kept_beyond_budget` (what the stroke keeps of the surface
-//!   as it began, counted in the store's budget, and the bytes the budget had no room for). What
-//!   the brush did between the last frame and this one (whose edits this frame shows) counts as
-//!   this frame's, its time `between_ms`. The owner's `prepare_ms` is the brush's work after the
-//!   hand-off, off the latency path: a big brush's catch-up (the finest work of dabs shown ahead of
-//!   it) while there is one, else warming the surface under a hovering pen.
+//!   as it began, counted in the store's budget, and the bytes the budget had no room for), and the
+//!   landings the previews took in ([`crate::frame::Settles`]): `settles_step` and `settle_step_ms`
+//!   (how many in a pen step, on the pen's path, and their time: none is the aim),
+//!   `settles_prepare` and `settle_prepare_ms` (in the work after the hand-off), and
+//!   `settle_reasons` (how many per reason, in the order of `sculpt::Settling::ALL`: asked, the
+//!   oldest stroke's last dab, its own new dabs, dabs applied at once, a preview a renderer waits
+//!   for, a display preview made, a seam gone, a rebase). What the brush did between the last frame
+//!   and this one (whose edits this frame shows) counts as this frame's, its time `between_ms`. The
+//!   owner's `prepare_ms` is the brush's work after the hand-off, off the latency path: a big
+//!   brush's catch-up (the finest work of dabs shown ahead of it) while there is one, else warming
+//!   the surface under a hovering pen.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -248,6 +254,16 @@ impl Line {
             .with("kept_tiles", brush.map(|b| b.kept.tiles))
             .with("kept_bytes", brush.map(|b| b.kept.bytes))
             .with("kept_beyond_budget", brush.map(|b| b.kept.beyond_budget))
+            .with("settles_step", brush.map(|b| b.settles.in_step))
+            .with("settle_step_ms", brush.map(|b| b.settles.step_time))
+            .with("settles_prepare", brush.map(|b| b.settles.in_prepare))
+            .with("settle_prepare_ms", brush.map(|b| b.settles.prepare_time))
+            .with(
+                "settle_reasons",
+                brush.map_or(Value::Null, |b| {
+                    Value::Ints(b.settles.reasons.iter().copied().map(u64::from).collect())
+                }),
+            )
     }
 
     /// The line with residency's fields from `counts`.

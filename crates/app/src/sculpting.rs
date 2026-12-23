@@ -359,7 +359,7 @@ use anyhow::{Result, anyhow};
 use geom::TileKey;
 use input::Phase;
 use render::camera::View;
-use sculpt::{Preview, SculptError, StoreSurface, apply_dabs};
+use sculpt::{Preview, SculptError, Settled, StoreSurface, apply_dabs};
 use store::{
     Evaluation, OpId, OpenStroke, PenSample as RecordSample, PenTilt, Project, ProjectError,
     ReservedOp, SpatialIndex, StrokeCamera, StrokeRecord, StrokeRecordError, TileStore,
@@ -375,7 +375,7 @@ pub(crate) use self::resume::{finish_restored, unseen_view};
 use crate::camera::{Camera, Pixel};
 use crate::frame::{
     Brush, BrushBudget, BrushChange, BrushContext, BrushReport, Drawing, Kept, LATENCY_AIM,
-    Landing, NotTakenOn, STROKE_QUIET, SampleTimes, recovery_report,
+    Landing, NotTakenOn, STROKE_QUIET, SampleTimes, Settles, recovery_report,
 };
 use crate::pen::{ForBrush, PenFrame, PenSample, Route};
 use crate::saving::DabsDropped;
@@ -1181,6 +1181,12 @@ pub(crate) struct Sculpting {
     preview: Option<Preview>,
     /// The catch-up done after the hand-off since the last step, which the next step reports.
     caught_up: BrushReport,
+    /// How often the previews had taken landings in, per reason, when that was last counted
+    /// into a report ([`Sculpting::count_settles`]).
+    settles_seen: [Settled; Settles::REASONS],
+    /// Whether the previews take every landing in as its batch lands, never later
+    /// ([`Sculpting::landing_at_once`]).
+    lands_at_once: bool,
     /// Whether a step between frames has shown or applied dabs no frame has drawn yet: while the
     /// pen draws, the catch-up then waits for that frame, which it would hold up.
     unframed: bool,
@@ -1278,6 +1284,8 @@ impl Sculpting {
             cost: DabCost::CALIBRATED,
             preview: Some(Preview::new()),
             caught_up: BrushReport::default(),
+            settles_seen: [Settled::default(); Settles::REASONS],
+            lands_at_once: false,
             unframed: false,
             next_stroke: 0,
             epoch: Instant::now(),
@@ -1311,6 +1319,43 @@ impl Sculpting {
         };
         brush.refresh_status();
         brush
+    }
+
+    /// This brush with its previews taking every landing in as its batch lands
+    /// ([`Sculpting::land`]) if `at_once`, rather than when the brush finds the time
+    /// ([`Sculpting::land_later`], the default): what is shown is the same either way, so a
+    /// measured run can tell what taking them in later buys and costs.
+    #[must_use]
+    pub(crate) const fn landing_at_once(mut self, at_once: bool) -> Self {
+        self.lands_at_once = at_once;
+        self
+    }
+
+    /// How often the previews took landings in since this was last asked, and for how long, as
+    /// a report tells it: on the pen's path if `in_step`, else in the work after a hand-off.
+    fn count_settles(&mut self, in_step: bool) -> Settles {
+        let mut settles = Settles::default();
+        let Some(preview) = &self.preview else {
+            return settles;
+        };
+        let (mut count, mut time) = (0_u64, Duration::ZERO);
+        let tallies = preview.settled().iter().zip(&mut self.settles_seen);
+        let tallies = tallies.zip(&mut settles.reasons);
+        for ((now, seen), reason) in tallies {
+            // A preview made anew counts from nothing again.
+            let more = now.count.saturating_sub(seen.count);
+            *reason = u32::try_from(more).unwrap_or(u32::MAX);
+            count += more;
+            time += now.time.saturating_sub(seen.time);
+            *seen = *now;
+        }
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if in_step {
+            (settles.in_step, settles.step_time) = (count, time);
+        } else {
+            (settles.in_prepare, settles.prepare_time) = (count, time);
+        }
+        settles
     }
 
     /// This brush costing its dabs by `cost`.
@@ -2585,6 +2630,7 @@ impl Sculpting {
         }
         let pending = self.preview.as_ref().is_some_and(Preview::displays_pending);
         let at_once = self.pen_on_stroke() && (self.strokes.len() == 1 || pending);
+        let at_once = at_once || self.lands_at_once;
         #[cfg(test)]
         let at_once = at_once || self.knob == Knob::LandsAtOnce;
         if at_once {
@@ -3222,146 +3268,18 @@ impl<'a> Scene<'a> {
     }
 }
 
-impl Brush for Sculpting {
-    fn step(
-        &mut self,
-        context: BrushContext<'_>,
-        pen: &PenFrame,
-        budget: &BrushBudget,
-    ) -> Result<BrushReport> {
-        self.installing = Installing::new();
-        self.keep_ahead();
-        let view = context.camera.view(context.size);
-        let mut report = BrushReport::default();
-        let mut scene = match Scene::of(context) {
-            Ok(scene) => scene,
-            Err(project) => {
-                if !self.strokes.is_empty() || !self.deferred.is_empty() {
-                    // Kept for a frame that can place them: the strokes they belong to go on, and
-                    // so does a stroke that waits to begin.
-                    let events = pen.brush_events().map(|event| match event {
-                        ForBrush::Sample(sample) => Some(*sample),
-                        ForBrush::StrokeElsewhere => None,
-                    });
-                    self.held.extend(events);
-                    self.finish_report(&mut report);
-                    report.busy = true;
-                }
-                // A `Down` held begins afresh in the frame that can place it.
-                self.unroute(project);
-                self.note_hover(pen, None);
-                self.refresh_status();
-                return Ok(report);
-            }
-        };
-        self.last_projector = Some(scene.projector);
-        if self.index_stale {
-            self.rebuild_index(&mut scene);
-        }
-        let held = std::mem::take(&mut self.held);
-        for event in &held {
-            self.admit(&mut scene, event.as_ref());
-        }
-        let events = pen.brush_events();
-        for event in events {
-            let sample = match event {
-                ForBrush::Sample(sample) => Some(sample),
-                ForBrush::StrokeElsewhere => None,
-            };
-            self.admit(&mut scene, sample);
-        }
-        self.work(&mut scene, &mut report, Some(budget));
-        if self.deferred_ready() {
-            // The stroke before them has ended: the deferred stroke begins on what it left.
-            self.release_deferred(&mut scene);
-            self.work(&mut scene, &mut report, Some(budget));
-        }
-        self.note_kept(scene.project.store());
-        // A `Down` routed and not taken by this step (claimed elsewhere since) begins nothing.
-        self.unroute(scene.project);
-        // A frame draws what the steps before it did; one between frames leaves it to the next.
-        self.unframed = budget.forces_progress()
-            && (self.unframed || report.dabs_shown > 0 || report.dabs_applied > 0);
-        self.note_hover(pen, view.as_ref());
-        let mut report = std::mem::take(&mut self.caught_up).then(report);
-        self.finish_report(&mut report);
-        if report.dabs_applied > 0 || report.dabs_shown > 0 {
-            self.last = report;
-        }
-        self.refresh_status();
-        Ok(report)
-    }
-
-    fn route(&mut self, context: BrushContext<'_>, down: &PenSample) -> Route {
-        // What the last `Down` routed left, if no step took it: this one's stands from here.
-        self.unroute(&mut *context.project);
-        self.route_missed = false;
-        let Ok(mut scene) = Scene::of(context) else {
-            return Route::Navigate;
-        };
-        let Some(ray) = ScreenPoint::new(down.at.x, down.at.y)
-            .ok()
-            .and_then(|screen| scene.projector.ray(screen))
-        else {
-            return Route::Navigate;
-        };
-        match self.route_on_futures(&mut scene, down) {
-            Some(Ok(true)) => return Route::Brush,
-            Some(Ok(false)) => {
-                self.route_missed = true;
-                return Route::Navigate;
-            }
-            Some(Err(error)) => {
-                self.fail("picking under the pen", &error);
-                return Route::Navigate;
-            }
-            // No stroke to begin over, or its surface can't be had: decided as it is.
-            None => {}
-        }
-        let mut surface = StoreSurface::new(scene.project.store(), scene.index);
-        let hit = surface.raycast(&ray);
-        if let Err(error) = surface.finish() {
-            self.fail("picking under the pen", &error);
-            return Route::Navigate;
-        }
-        match hit {
-            Some(hit) => {
-                self.routed = Some(Routed::Hit(ray, hit));
-                Route::Brush
-            }
-            // A `Down` over strokes still landing whose futures can't be had waits for them, and
-            // begins on what they leave: one on their fresh ridge, off the surface the oldest
-            // began on, brushes too, as far as their dabs have landed.
-            None if !self.strokes.is_empty() || !self.deferred.is_empty() => {
-                let narrow = store::Ray::new(ray.origin().to_f32(), ray.direction().to_f32());
-                let landed = narrow
-                    .map(|narrow| scene.index.raycast_triangle(scene.project.store(), &narrow));
-                match landed {
-                    Some(Ok(Some(_))) => Route::Brush,
-                    Some(Err(error)) => {
-                        self.fail("picking under the pen", &error);
-                        Route::Navigate
-                    }
-                    Some(Ok(None)) => {
-                        self.route_missed = true;
-                        Route::Navigate
-                    }
-                    None => Route::Navigate,
-                }
-            }
-            None => {
-                self.route_missed = true;
-                Route::Navigate
-            }
-        }
-    }
-
-    fn prepare(&mut self, context: BrushContext<'_>, deadline: Instant) -> Result<bool> {
+impl Sculpting {
+    /// The brush's work after a frame's hand-off, until `deadline` ([`Brush::prepare`]): the
+    /// previews a renderer waits for, a later stroke's display previews whose futures came in,
+    /// the ground ahead of a drawing pen, the catch-up, and under a hovering pen the futures
+    /// and seams a `Down` there would read. Returns whether more is wanted.
+    fn prepare_scene(&mut self, context: BrushContext<'_>, deadline: Instant) -> bool {
         self.installing = Installing::new();
         self.keep_ahead();
         let Ok(mut scene) = Scene::of(context) else {
-            return Ok(false);
+            return false;
         };
+
         // The previews the renderer waits for, a few a call, off the pen's path: it draws their
         // ancestors meanwhile.
         if let Some(preview) = &mut self.preview
@@ -3445,7 +3363,7 @@ impl Brush for Sculpting {
             let more_ahead = more_ahead || self.note_seams_ahead(&mut scene, warming, deadline);
             // More of the catch-up wanted only while it moves on: a pen drawing takes only dabs
             // that fit, and the next frame (wanted while dabs are queued) tries again.
-            return Ok((progress && self.queued() > 0) || more_ahead);
+            return (progress && self.queued() > 0) || more_ahead;
         }
         let more_ahead = listed && self.make_ahead_in_time(&mut scene, ahead_first, deadline);
         let more_ahead = more_ahead || self.note_seams_ahead(&mut scene, warming, deadline);
@@ -3462,7 +3380,151 @@ impl Brush for Sculpting {
             self.warm_batch(&mut scene);
             worked = true;
         }
-        Ok(!self.warm.todo.is_empty() || more_ahead)
+        !self.warm.todo.is_empty() || more_ahead
+    }
+}
+
+impl Brush for Sculpting {
+    fn step(
+        &mut self,
+        context: BrushContext<'_>,
+        pen: &PenFrame,
+        budget: &BrushBudget,
+    ) -> Result<BrushReport> {
+        self.installing = Installing::new();
+        self.keep_ahead();
+        let view = context.camera.view(context.size);
+        let mut report = BrushReport::default();
+        let mut scene = match Scene::of(context) {
+            Ok(scene) => scene,
+            Err(project) => {
+                if !self.strokes.is_empty() || !self.deferred.is_empty() {
+                    // Kept for a frame that can place them: the strokes they belong to go on, and
+                    // so does a stroke that waits to begin.
+                    let events = pen.brush_events().map(|event| match event {
+                        ForBrush::Sample(sample) => Some(*sample),
+                        ForBrush::StrokeElsewhere => None,
+                    });
+                    self.held.extend(events);
+                    self.finish_report(&mut report);
+                    report.busy = true;
+                }
+                // A `Down` held begins afresh in the frame that can place it.
+                self.unroute(project);
+                self.note_hover(pen, None);
+                self.refresh_status();
+                return Ok(report);
+            }
+        };
+        self.last_projector = Some(scene.projector);
+        if self.index_stale {
+            self.rebuild_index(&mut scene);
+        }
+        let held = std::mem::take(&mut self.held);
+        for event in &held {
+            self.admit(&mut scene, event.as_ref());
+        }
+        let events = pen.brush_events();
+        for event in events {
+            let sample = match event {
+                ForBrush::Sample(sample) => Some(sample),
+                ForBrush::StrokeElsewhere => None,
+            };
+            self.admit(&mut scene, sample);
+        }
+        self.work(&mut scene, &mut report, Some(budget));
+        if self.deferred_ready() {
+            // The stroke before them has ended: the deferred stroke begins on what it left.
+            self.release_deferred(&mut scene);
+            self.work(&mut scene, &mut report, Some(budget));
+        }
+        self.note_kept(scene.project.store());
+        // A `Down` routed and not taken by this step (claimed elsewhere since) begins nothing.
+        self.unroute(scene.project);
+        // A frame draws what the steps before it did; one between frames leaves it to the next.
+        self.unframed = budget.forces_progress()
+            && (self.unframed || report.dabs_shown > 0 || report.dabs_applied > 0);
+        self.note_hover(pen, view.as_ref());
+        report.settles = self.count_settles(true);
+        let mut report = std::mem::take(&mut self.caught_up).then(report);
+        self.finish_report(&mut report);
+        if report.dabs_applied > 0 || report.dabs_shown > 0 {
+            self.last = report;
+        }
+        self.refresh_status();
+        Ok(report)
+    }
+
+    fn route(&mut self, context: BrushContext<'_>, down: &PenSample) -> Route {
+        // What the last `Down` routed left, if no step took it: this one's stands from here.
+        self.unroute(&mut *context.project);
+        self.route_missed = false;
+        let Ok(mut scene) = Scene::of(context) else {
+            return Route::Navigate;
+        };
+        let Some(ray) = ScreenPoint::new(down.at.x, down.at.y)
+            .ok()
+            .and_then(|screen| scene.projector.ray(screen))
+        else {
+            return Route::Navigate;
+        };
+        match self.route_on_futures(&mut scene, down) {
+            Some(Ok(true)) => return Route::Brush,
+            Some(Ok(false)) => {
+                self.route_missed = true;
+                return Route::Navigate;
+            }
+            Some(Err(error)) => {
+                self.fail("picking under the pen", &error);
+                return Route::Navigate;
+            }
+            // No stroke to begin over, or its surface can't be had: decided as it is.
+            None => {}
+        }
+        let mut surface = StoreSurface::new(scene.project.store(), scene.index);
+        let hit = surface.raycast(&ray);
+        if let Err(error) = surface.finish() {
+            self.fail("picking under the pen", &error);
+            return Route::Navigate;
+        }
+        match hit {
+            Some(hit) => {
+                self.routed = Some(Routed::Hit(ray, hit));
+                Route::Brush
+            }
+            // A `Down` over strokes still landing whose futures can't be had waits for them, and
+            // begins on what they leave: one on their fresh ridge, off the surface the oldest
+            // began on, brushes too, as far as their dabs have landed.
+            None if !self.strokes.is_empty() || !self.deferred.is_empty() => {
+                let narrow = store::Ray::new(ray.origin().to_f32(), ray.direction().to_f32());
+                let landed = narrow
+                    .map(|narrow| scene.index.raycast_triangle(scene.project.store(), &narrow));
+                match landed {
+                    Some(Ok(Some(_))) => Route::Brush,
+                    Some(Err(error)) => {
+                        self.fail("picking under the pen", &error);
+                        Route::Navigate
+                    }
+                    Some(Ok(None)) => {
+                        self.route_missed = true;
+                        Route::Navigate
+                    }
+                    None => Route::Navigate,
+                }
+            }
+            None => {
+                self.route_missed = true;
+                Route::Navigate
+            }
+        }
+    }
+
+    fn prepare(&mut self, context: BrushContext<'_>, deadline: Instant) -> Result<bool> {
+        let more = self.prepare_scene(context, deadline);
+        // Told by the next step's report, with the catch-up's.
+        let settles = self.count_settles(false);
+        self.caught_up.settles = self.caught_up.settles.then(settles);
+        Ok(more)
     }
 
     fn next_sample_due(&self) -> Option<Instant> {

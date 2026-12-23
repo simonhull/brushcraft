@@ -123,7 +123,7 @@ pub(crate) fn start(mut project: Project, gpu: Arc<Gpu>, mut setup: Setup) -> Re
         .and_then(|residency| Ok((residency, Picker::load(&mut project)?)));
     match ready {
         Ok((residency, picker)) => {
-            let brush = Sculpting::new(&mut project);
+            let brush = Sculpting::new(&mut project).landing_at_once(setup.land_at_once);
             let owner = Owner::new(project, brush, residency, setup, Instant::now());
             // Opening a project starts framed (a scripted run's path sets its view instead).
             let mut owner = match picker {
@@ -837,6 +837,7 @@ fn run_offscreen(options: &Options, project: ProjectToOpen) -> Result<Summary> {
         script: options.script(),
         record: options.record_setup(render.timing(), opening),
         show_bar: options.show_bar,
+        land_at_once: options.land_at_once,
     };
     let mut owner = start(project, Arc::clone(&gpu), setup)?;
     if let Some(note) = &note {
@@ -1915,6 +1916,7 @@ mod tests {
             script: None,
             record: None,
             show_bar: false,
+            land_at_once: false,
         }
     }
 

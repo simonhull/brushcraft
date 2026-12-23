@@ -300,6 +300,49 @@ pub(crate) struct BrushReport {
     /// What the brush's stroke keeps of the surface as it began, as the step ends: its tiles and
     /// bytes, and the bytes of them the budget had no room for.
     pub(crate) kept: Kept,
+    /// The landings the brush's previews took in after the batches that landed them.
+    pub(crate) settles: Settles,
+}
+
+/// How often a brush's previews took in landings they had only noted as their batches landed,
+/// and what that cost, as [`BrushReport::settles`] reports it.
+///
+/// A landing noted costs the previews nothing until it is taken in; taking it in on the pen's
+/// path is time between a pen sample and its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Settles {
+    /// How many times in a pen step (a frame's own, or one between frames): on the pen's path.
+    pub(crate) in_step: usize,
+    /// The time those took.
+    pub(crate) step_time: Duration,
+    /// How many times in the brush's work after a frame's hand-off, off the pen's path.
+    pub(crate) in_prepare: usize,
+    /// The time those took.
+    pub(crate) prepare_time: Duration,
+    /// How many times per reason, in the brush's own order of reasons.
+    pub(crate) reasons: [u32; Settles::REASONS],
+}
+
+impl Settles {
+    /// How many reasons are told apart.
+    pub(crate) const REASONS: usize = 9;
+
+    /// These and `later`, summed.
+    #[must_use]
+    pub(crate) fn then(self, later: Self) -> Self {
+        let mut reasons = self.reasons;
+        let pairs = reasons.iter_mut().zip(later.reasons);
+        for (sum, more) in pairs {
+            *sum = sum.saturating_add(more);
+        }
+        Self {
+            in_step: self.in_step + later.in_step,
+            step_time: self.step_time + later.step_time,
+            in_prepare: self.in_prepare + later.in_prepare,
+            prepare_time: self.prepare_time + later.prepare_time,
+            reasons,
+        }
+    }
 }
 
 /// What a brush's stroke keeps of the surface as it began (a sculpting stroke's pen-down data),
@@ -317,8 +360,8 @@ pub(crate) struct Kept {
 
 impl BrushReport {
     /// This report followed by `later`, a later step's: what both applied and showed (the tiles
-    /// edited summed, not a union), the earlier sample of the two, and the later step's state
-    /// (carried, catching up, busy, open, kept).
+    /// edited summed, not a union), the landings both took in, the earlier sample of the two,
+    /// and the later step's state (carried, catching up, busy, open, kept).
     #[must_use]
     pub(crate) fn then(self, later: Self) -> Self {
         let oldest = match (self.oldest, later.oldest) {
@@ -336,6 +379,7 @@ impl BrushReport {
             busy: later.busy,
             open: later.open,
             kept: later.kept,
+            settles: self.settles.then(later.settles),
         }
     }
 }
@@ -1023,6 +1067,10 @@ pub(crate) struct Setup {
     pub(crate) record: Option<RecordSetup>,
     /// Whether a bar stays up, to measure the UI's cost ([`Dialogs::show_test_bar`]).
     pub(crate) show_bar: bool,
+    /// Whether the brush's previews take every landing in as its batch lands, rather than when
+    /// the brush finds the time: a scripted run's switch (`--land-at-once`), for measuring what
+    /// taking them in later buys and costs.
+    pub(crate) land_at_once: bool,
 }
 
 impl Setup {
