@@ -9,6 +9,7 @@ use super::*;
 use crate::bounds;
 use crate::bytes::KEY_LEN;
 use crate::fixture::{self, mesh, meta};
+use crate::stroke_record::tests::wobbly;
 use crate::test_dir::TestDir;
 
 fn key(face: u32, tx: u16) -> TileKey {
@@ -1248,4 +1249,146 @@ fn new_files_state_version_2_and_unknown_versions_are_refused() {
             "version {version}"
         );
     }
+}
+
+/// Going back to the last save point drops every kind of record written since, from the file and
+/// from memory, and the file goes on from there as if they had never been.
+#[test]
+fn discarding_goes_back_to_the_last_save_point() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let stroke = |n| frame_stroke(&wobbly(op(n), 5, n)).unwrap();
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.write_displacement(key(2, 0), op(2), &tile(2.0)).unwrap();
+    f.write_bounds(key(1, 0), Some(&bound(1.0)), Stamp::ZERO)
+        .unwrap();
+    f.append_strokes(&[stroke(1)]).unwrap();
+    let point = f.save().unwrap();
+    let want = state_of(&f);
+    let good = std::fs::read(&path).unwrap();
+
+    f.open_cut(Stamp::ZERO);
+    f.write_displacement(key(2, 0), op(3), &tile(3.0)).unwrap();
+    f.write_displacement(key(3, 0), op(4), &tile(4.0)).unwrap();
+    f.write_bounds(key(2, 0), None, Stamp::ZERO).unwrap();
+    f.append_strokes(&[stroke(2)]).unwrap();
+    f.discard_unsaved().unwrap();
+    f.check_live();
+    assert_eq!(state_of(&f), want, "as last saved");
+    assert_eq!(f.head(), Some(op(2)));
+    assert_eq!(f.last_save_point(), Some(point));
+    assert_eq!(f.stroke_count(), 1);
+    assert!(!f.has_unsaved_records() && f.cut_at().is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), good, "cut off");
+
+    // The dropped stroke's op isn't held any more: its record goes in again.
+    f.append_strokes(&[stroke(1), stroke(2)]).unwrap();
+    assert_eq!(f.stroke_count(), 2, "the second again, not the first");
+    f.write_displacement(key(3, 0), op(5), &tile(5.0)).unwrap();
+    f.save().unwrap();
+    let written = state_of(&f);
+    drop(f);
+    let opened = ProjectFile::open(&path).unwrap();
+    assert_eq!(state_of(&opened), written, "what was written after the cut");
+    assert_eq!(opened.stroke_count(), 2);
+}
+
+#[test]
+fn discarding_before_the_first_save_point_leaves_the_leading_records() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.discard_unsaved().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    assert_eq!((f.keys().count(), f.head()), (0, None));
+}
+
+/// A cut that fails leaves the state read the last save point's, and is made by the next try.
+#[test]
+fn a_cut_that_fails_is_tried_again() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.save().unwrap();
+    let want = state_of(&f);
+    let good = std::fs::read(&path).unwrap();
+    f.write_displacement(key(1, 0), op(2), &tile(2.0)).unwrap();
+    f.fail_cuts(1);
+    assert!(matches!(f.discard_unsaved(), Err(FileError::Io(_))));
+    assert_eq!(state_of(&f), want, "the last save point's state");
+    assert_ne!(std::fs::read(&path).unwrap(), good, "not cut");
+    f.retry_discard().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), good, "cut");
+    f.write_displacement(key(1, 0), op(3), &tile(3.0)).unwrap();
+    f.retry_discard().unwrap();
+    assert!(f.has_unsaved_records(), "nothing left to discard");
+}
+
+#[test]
+fn a_read_only_file_is_never_cut() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let good = saved_three_times(&path);
+    let first = ProjectFile::open(&path).unwrap().save_points().unwrap()[0];
+    let mut f = ProjectFile::open_at(&path, first).unwrap();
+    assert!(matches!(f.discard_unsaved(), Err(FileError::ReadOnly)));
+    f.retry_discard().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+}
+
+/// The header upgraded with a discarded record may never have reached the disk, so the next record
+/// upgrades it again.
+#[test]
+fn a_header_upgraded_since_the_save_point_is_upgraded_again() {
+    let dir = TestDir::new();
+    let path = dir.path("old.bcrf");
+    let mut writer = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    writer.save().unwrap();
+    drop(writer);
+    let set_version_1 = || {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+    };
+    set_version_1();
+    let mut f = ProjectFile::open(&path).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.discard_unsaved().unwrap();
+    // The upgrade's page was lost.
+    set_version_1();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    assert_eq!(header_version(&path), 2, "upgraded again");
+    f.save().unwrap();
+    set_version_1();
+    f.write_displacement(key(1, 0), op(2), &tile(2.0)).unwrap();
+    f.discard_unsaved().unwrap();
+    f.write_displacement(key(1, 0), op(2), &tile(2.0)).unwrap();
+    assert_eq!(
+        header_version(&path),
+        1,
+        "a save point holds the upgrade: not written again"
+    );
+}
+
+/// An open for writing trusts the save point it finds only once it is synced; one that never writes
+/// doesn't sync.
+#[test]
+fn a_writable_open_syncs_the_save_point_it_loads() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let good = saved_three_times(&path);
+    let first = ProjectFile::open(&path).unwrap().save_points().unwrap()[0];
+    fail_next_open_sync();
+    drop(ProjectFile::inspect(&path).unwrap());
+    drop(ProjectFile::open_at(&path, first).unwrap());
+    assert!(
+        matches!(ProjectFile::open(&path), Err(FileError::Io(_))),
+        "its sync fails"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), good, "left as it was");
+    drop(ProjectFile::open(&path).unwrap());
 }

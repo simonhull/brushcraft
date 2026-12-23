@@ -28,6 +28,18 @@
 //! save has only its fixed part left. The records it copies are part of the save: no save point
 //! names them until the save does, and if none ever does, the file discards them as it opens.
 //!
+//! # A save that fails
+//!
+//! After a failed sync the kernel may have dropped the unwritten pages, and a later sync proves
+//! nothing about them, so a save point past them could rest on a hole and open as damage. So a
+//! save, or a slice of one, that fails before its save point is durable cuts the project file back
+//! to its last save point **at once**, and the next save copies every edit again. At once, not
+//! before the next write: the Index of a save whose last sync failed reads back whole while the
+//! page cache has it, and a project closed and opened again would take it for a good save point. A
+//! cut that fails is tried again before the file is next written, which fails until it succeeds,
+//! and once more as the project lets the file go. If that fails too, the next open can't tell: the
+//! kernel reported the failed sync to the save, and won't again.
+//!
 //! # Saving comes first
 //!
 //! **A save always succeeds if the project file can be written.** The recovery directory never
@@ -846,8 +858,10 @@ impl Project {
     /// An error means the project isn't saved: it goes on as before, its edits unsaved, and
     /// saving again works. [`ProjectError::NoPath`] for a project never saved, or restored onto
     /// an earlier save point; [`ProjectError::Cache`] from installing prefetched tiles, or if
-    /// the save fails ([`CacheError::Save`]: the project file may hold the tiles without a save
-    /// point; saving again writes them again). Once the save point is written, only a store
+    /// the save fails ([`CacheError::Save`]): the project file is cut back to its last save point
+    /// then, before it is written again, and saving again writes every edit again (see the module
+    /// notes). [`ProjectError::Store`] if a cut an earlier failure left to make fails again, with
+    /// nothing written. Once the save point is written, only a store
     /// that can't be moved onto it fails the save: [`ProjectError::Cache`] if the rebase is
     /// refused, and the error of the fresh recovery file if no scratch file can be made in its
     /// place either. The project file holds the save point then, but the project goes on over
@@ -859,21 +873,34 @@ impl Project {
         }
         let mut kept = self.prepare_save()?;
         let mut project = self.file.take().ok_or(ProjectError::NoPath)?;
-        let switched = self
-            .store
-            .save_into(&mut project)
-            .map_err(ProjectError::from)
-            .and_then(|saved| {
-                self.unreported.extend(saved.lost());
-                self.switch(saved, &project, &path)
-            });
+        let switched = self.write_save(&mut project).and_then(|saved| {
+            self.unreported.extend(saved.lost());
+            self.switch(saved, &project, &path)
+        });
         self.file = Some(project);
         if switched.is_err() {
-            // What the file holds past its last save point is in doubt, so it is all written again.
             self.store.forget_copied_ahead();
         }
         kept.extend(switched?);
         Ok(self.outcome(kept))
+    }
+
+    /// Writes the edits and their save point into `project`, the project file; if that fails, cuts
+    /// the file back to its last save point at once (see "A save that fails" in the module notes).
+    ///
+    /// # Errors
+    ///
+    /// [`ProjectError::Store`] if a cut left to make fails again, with nothing written;
+    /// [`ProjectError::Cache`] as [`TileStore::save_into`], whatever came of the cut then.
+    fn write_save(&mut self, project: &mut ProjectFile) -> Result<Saved, ProjectError> {
+        project.retry_discard()?;
+        self.store.save_into(project).map_err(|error| {
+            // The copies made ahead go with the cut.
+            self.store.forget_copied_ahead();
+            // A cut that fails is left for the next write, or the close; the save's error is told.
+            drop(project.discard_unsaved());
+            error.into()
+        })
     }
 
     /// A slice of the work of the next [`Project::save`], done ahead of it, for a caller that
@@ -893,7 +920,9 @@ impl Project {
     ///
     /// [`ProjectError::NoPath`] for a project never saved, or restored onto an earlier save
     /// point, as [`Project::save`] gives; [`ProjectError::Cache`] if a write to the project file
-    /// fails. The project goes on as before, and saving again works.
+    /// fails, which cuts the file back to its last save point as a failed save does, the slices
+    /// before it included; [`ProjectError::Store`] if such a cut is still to be made and fails
+    /// again. The project goes on as before, and saving again works.
     pub fn save_ahead(&mut self, deadline: Instant) -> Result<SaveAhead, ProjectError> {
         if self.path.is_none() {
             return Err(ProjectError::NoPath);
@@ -903,7 +932,12 @@ impl Project {
             return Ok(SaveAhead::Flushing);
         }
         let project = self.file.as_mut().ok_or(ProjectError::NoPath)?;
-        Ok(match self.store.copy_ahead(project, deadline)? {
+        project.retry_discard()?;
+        let copied = self.store.copy_ahead(project, deadline).inspect_err(|_| {
+            // As for a save: the store has forgotten the copies, and a cut that fails is left.
+            drop(project.discard_unsaved());
+        });
+        Ok(match copied? {
             Some(left) => SaveAhead::Copying(left),
             None => SaveAhead::Ready,
         })
@@ -911,7 +945,8 @@ impl Project {
 
     /// Saves the project as a new project file at `path`, with a new project id, and goes on
     /// with that one: every tile of the last save point copied (as records, not re-encoded),
-    /// then the edits since, then a save point. The old project file isn't written to.
+    /// then the edits since, then a save point. The old project file isn't written to, but to cut
+    /// off what a failed save left past its last save point, if that is still to be done.
     ///
     /// The file is written as a temporary file beside `path` and moved into place once its
     /// save point is durable, so `path` never names a half-written project. The move never
@@ -963,9 +998,19 @@ impl Project {
         kept.extend(self.switch(saved, &project, &path)?);
         // The switch has happened: the store reads the new project file, so the project holds
         // it, and saves go to it. The old project file closes here, and its lock goes with it.
+        self.finish_cut();
         self.file = Some(project);
         self.path = Some(path);
         Ok(self.outcome(kept))
+    }
+
+    /// Tries once more the cut a failed save left to make in the project file, if one is (see "A
+    /// save that fails" in the module notes), before the project lets the file go. Best effort: the
+    /// save's failure was told, and there is no later moment to try at.
+    fn finish_cut(&mut self) {
+        if let Some(file) = &mut self.file {
+            drop(file.retry_discard());
+        }
     }
 
     /// Whether a save must wait ([`ProjectError::StillLanding`]): an open stroke's dabs still
@@ -1987,13 +2032,16 @@ impl Project {
 }
 
 /// Closes the recovery writer on the store: its last flushes are finished as far as they can
-/// be, and its subscription to the change feed is released. The recovery file is kept.
+/// be, and its subscription to the change feed is released. The recovery file is kept. Every close
+/// ends here, so this is also where a cut a failed save left to make in the project file is tried
+/// for the last time.
 impl Drop for Project {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
             // Nothing to report to; the recovery file holds whatever was durable.
             drop(writer.close(&mut self.store, Instant::now()));
         }
+        self.finish_cut();
     }
 }
 

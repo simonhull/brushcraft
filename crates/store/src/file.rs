@@ -89,8 +89,11 @@ pub struct TileBytes {
     pub body: Vec<u8>,
 }
 
-/// Where a record lives: its first byte and its whole length. Records are never moved or
-/// overwritten while the file is open, so a location stays valid after later appends.
+/// Where a record lives: its first byte and its whole length.
+///
+/// Records are never moved while the file is open, and none a save point holds is overwritten, so
+/// a location stays valid after later appends. One past the last save point is good only until
+/// [`ProjectFile::discard_unsaved`] cuts it off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Loc {
     /// The record's first byte, from the start of the file.
@@ -245,6 +248,17 @@ impl SavedState {
             parent: None,
         }
     }
+
+    /// Every record its Index chain names, by name: what [`ProjectFile::live`] is with nothing
+    /// written since.
+    fn live(&self) -> BTreeMap<Name, Loc> {
+        let tiles = self.tiles.iter().map(|(key, &loc)| (Name::Tile(*key), loc));
+        let bounds = self
+            .bounds
+            .iter()
+            .map(|(key, &loc)| (Name::Bounds(*key), loc));
+        tiles.chain(bounds).collect()
+    }
 }
 
 /// The records a save point holds without its Index naming them, each in file order: every
@@ -329,6 +343,15 @@ pub struct ProjectFile {
     file: Arc<LockedFile>,
     /// Where the next record goes.
     end: u64,
+    /// Where the last save point ends, just past its Index; before the first, where the leading
+    /// records do. What [`ProjectFile::discard_unsaved`] cuts the file back to. In a file opened
+    /// at one of its save points ([`ProjectFile::open_at`]), which is never written, its
+    /// length.
+    saved_end: u64,
+    /// Whether the file is still to be cut back to its last save point: a save or an append
+    /// failed, and so has every cut since (see [`ProjectFile::discard_unsaved`]). Nothing may be
+    /// appended meanwhile.
+    doubtful: bool,
     /// Each live tile's and bounds' latest record, saved or not: what reads find.
     ///
     /// **Invariant:** `live` is `saved`'s records with `pending`'s put in over them (just
@@ -336,8 +359,10 @@ pub struct ProjectFile {
     /// last one's and the records written since (see [`SavedState`]), which is right only while
     /// this holds. So every record appended goes into `live` and `pending` together, through
     /// [`ProjectFile::note`]; loading a save point sets `live` and `saved` from the same chain,
-    /// with `pending` empty; and a save point leaves in `pending` only the records past its
-    /// cut, which `live` holds too. Tests assert it before and after every save point.
+    /// with `pending` empty, and so does going back to the last one
+    /// ([`ProjectFile::discard_unsaved`]); and a save point leaves in `pending` only the records
+    /// past its cut, which `live` holds too. Tests assert it before and after every save
+    /// point.
     live: BTreeMap<Name, Loc>,
     /// Entries written since the last Index (see the invariant on `live`).
     pending: BTreeMap<Name, Loc>,
@@ -364,6 +389,9 @@ pub struct ProjectFile {
     /// The format version the file's header states: an older file's is rewritten to the
     /// current one before the first record appended to it (see [`upgrade_header`]).
     version: Version,
+    /// `version` as of the last save point: a header upgraded since may not have reached the disk,
+    /// so [`ProjectFile::discard_unsaved`] goes back to this one.
+    saved_version: Version,
     /// The cut the next save point is written for, while one is open (see [`Cut`]).
     cut: Option<Cut>,
     /// Makes the next save point's derivation leave out its first new tile record: for tests
@@ -375,6 +403,50 @@ pub struct ProjectFile {
     /// for tests of a save, or a flush, made again.
     #[cfg(test)]
     fail_next_save: bool,
+    /// Makes this sync of the next [`ProjectFile::save`] fail, and says what becomes of the pages
+    /// it was to write (see [`ProjectFile::fail_next_sync`]).
+    #[cfg(test)]
+    fail_next_sync: Option<(SaveSync, Pages)>,
+    /// How many of the next cuts [`ProjectFile::discard_unsaved`] makes fail, before they change
+    /// the file.
+    #[cfg(test)]
+    fail_cuts: u32,
+    /// How many of the next [`ProjectFile::append_record`]s fail halfway through their record.
+    #[cfg(test)]
+    fail_appends: u32,
+}
+
+/// One of the two syncs of a [`ProjectFile::save`], for a test to fail.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveSync {
+    /// The first, of the records the save point will name.
+    Records,
+    /// The second, of the save point's Index.
+    Index,
+}
+
+/// What becomes of the pages a sync that a test fails was to write: neither way are they on disk.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pages {
+    /// The page cache still has them: the file reads as it was written until the power goes.
+    Cached,
+    /// They are gone at once, and read as zeros.
+    Lost,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: makes the next sync of a writable open on this thread fail (see
+    /// [`fail_next_open_sync`]).
+    static FAIL_OPEN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: makes the next writable open on this thread fail to sync the file it opened.
+#[cfg(test)]
+pub(crate) fn fail_next_open_sync() {
+    FAIL_OPEN_SYNC.set(true);
 }
 
 /// A save point in the making: the state of the file as of a write of the store (the cut),
@@ -543,6 +615,8 @@ impl ProjectFile {
             mesh_record,
             file: Arc::new(file),
             end: leading.len() as u64,
+            saved_end: leading.len() as u64,
+            doubtful: false,
             live: BTreeMap::new(),
             pending: BTreeMap::new(),
             strokes: Vec::new(),
@@ -553,11 +627,18 @@ impl ProjectFile {
             head: None,
             access: Access::ReadWrite,
             version: Version::Current,
+            saved_version: Version::Current,
             cut: None,
             #[cfg(test)]
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
+            #[cfg(test)]
+            fail_next_sync: None,
+            #[cfg(test)]
+            fail_cuts: 0,
+            #[cfg(test)]
+            fail_appends: 0,
         })
     }
 
@@ -570,6 +651,13 @@ impl ProjectFile {
     /// the file opens at the save point, as it was when that operation began. Records before a
     /// good save point were complete when it was written; damage inside them is caught by their
     /// checksums when they are read.
+    ///
+    /// **It is synced before it is trusted.** A process killed between writing an Index and syncing
+    /// it leaves a save point that reads back whole from the page cache and isn't on disk, and one
+    /// appended after it would then rest on a hole. So an open for writing syncs the file, and
+    /// fails if that fails. The kernel reports a failed write-back once: a failure an earlier
+    /// open or process was told of isn't seen here, which is why a failed save cuts the file
+    /// back itself (see `ProjectFile::discard_unsaved`).
     ///
     /// The file must begin with its `Meta` and `Mesh` records, whose mesh must match the meta's
     /// hash. They are checked before anything else: damage there fails the open and leaves the
@@ -659,6 +747,8 @@ impl ProjectFile {
             mesh_record: leading.mesh_record,
             file: Arc::new(file),
             end: leading.end,
+            saved_end: leading.end,
+            doubtful: false,
             live: BTreeMap::new(),
             pending: BTreeMap::new(),
             strokes: Vec::new(),
@@ -669,11 +759,18 @@ impl ProjectFile {
             head: None,
             access,
             version,
+            saved_version: version,
             cut: None,
             #[cfg(test)]
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
+            #[cfg(test)]
+            fail_next_sync: None,
+            #[cfg(test)]
+            fail_cuts: 0,
+            #[cfg(test)]
+            fail_appends: 0,
         };
         let tail = this.load_base(&heads, len)?;
         if this.end < len {
@@ -687,13 +784,18 @@ impl ProjectFile {
                 return Err(FileError::DamagedMidFile { offset: stopped_at });
             }
             match repair {
-                Repair::Truncate => {
-                    this.file.set_len(this.end)?;
-                    this.file.sync_all()?;
-                }
+                Repair::Truncate => this.file.set_len(this.end)?,
                 Repair::Refuse => return Err(FileError::NeedsRepair { offset: this.end }),
                 Repair::Ignore => {}
             }
+        }
+        if repair == Repair::Truncate {
+            #[cfg(test)]
+            if FAIL_OPEN_SYNC.take() {
+                return Err(io::Error::other("an open's sync failing, for the test").into());
+            }
+            // The save point, and the cut if there was one.
+            this.file.sync_all()?;
         }
         Ok(this)
     }
@@ -751,6 +853,8 @@ impl ProjectFile {
             mesh_record: leading.mesh_record,
             file: Arc::new(file),
             end: len,
+            saved_end: len,
+            doubtful: false,
             live: chain.live,
             pending: BTreeMap::new(),
             strokes: Vec::new(),
@@ -761,11 +865,18 @@ impl ProjectFile {
             head: chain.head,
             access: Access::ReadOnly,
             version,
+            saved_version: version,
             cut: None,
             #[cfg(test)]
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
+            #[cfg(test)]
+            fail_next_sync: None,
+            #[cfg(test)]
+            fail_cuts: 0,
+            #[cfg(test)]
+            fail_appends: 0,
         })
     }
 
@@ -815,6 +926,7 @@ impl ProjectFile {
                 self.deltas = chain.deltas;
                 self.head = chain.head;
                 self.end = offset + head.total();
+                self.saved_end = self.end;
                 return Ok(at + 1);
             }
         }
@@ -1042,6 +1154,13 @@ impl ProjectFile {
         if self.version != Version::Current {
             upgrade_header(&self.file)?;
             self.version = Version::Current;
+        }
+        #[cfg(test)]
+        if let Some(left) = self.fail_appends.checked_sub(1) {
+            self.fail_appends = left;
+            let (half, _) = record.split_at(record.len() / 2);
+            self.file.write_all_at(half, self.end)?;
+            return Err(io::Error::other("an append failing, for the test").into());
         }
         self.file.write_all_at(record, self.end)?;
 
@@ -1580,24 +1699,96 @@ impl ProjectFile {
     /// every 16th time, otherwise only those written since the last save. It names the latest
     /// state: an open cut is dropped.
     ///
+    /// On an error, what the file holds past its last save point is in doubt: after a failed sync
+    /// the kernel may have dropped the unwritten pages, and a later sync that succeeds proves
+    /// nothing about them. A save point past them could rest on a hole. So the file must be cut
+    /// back to its last save point before it is written again, and every record since appended
+    /// again: [`crate::Project`], which saves a project file, does so at once.
+    ///
     /// # Errors
     ///
     /// [`FileError::ReadOnly`], [`FileError::TooLarge`], [`FileError::Io`];
-    /// [`FileError::SavePointMismatch`] (a bug), with nothing written.
+    /// [`FileError::SavePointMismatch`] (a bug), with no Index written.
     pub fn save(&mut self) -> Result<u64, FileError> {
         if self.access == Access::ReadOnly {
             return Err(FileError::ReadOnly);
         }
         self.cut = None;
         // Tiles are durable before the Index that names them.
+        #[cfg(test)]
+        self.fail_sync(SaveSync::Records)?;
         self.file.sync_data()?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_save) {
             return Err(io::Error::other("a save failing, for the test").into());
         }
         let appended = self.append_index()?;
+        #[cfg(test)]
+        self.fail_sync(SaveSync::Index)?;
         self.file.sync_data()?;
         Ok(self.commit_index(appended))
+    }
+
+    /// Goes back to the last save point, after a save or an append failed: cuts off whatever
+    /// follows it in the file, durably, and forgets every record appended since. A save point
+    /// already committed is kept, so a failure that came after it loses nothing.
+    ///
+    /// The cut is synced before this returns, as a new record appended over an old Index still on
+    /// disk could leave that Index past a half-written one, which opens as damage.
+    ///
+    /// What is read from then on is the last save point's state, whether the cut succeeds or not.
+    /// If it fails, the file must not be appended to until [`ProjectFile::retry_discard`]
+    /// succeeds.
+    ///
+    /// The last save point must be durable, so this is for a file saved by [`ProjectFile::save`]
+    /// alone, never one a recovery writer streams ([`ProjectFile::write_save_point`] syncs
+    /// nothing). Every location past that save point is void: the caller forgets any it holds
+    /// ([`UnnamedCopy`]).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::ReadOnly`], with nothing changed; [`FileError::Io`] if the cut or its sync
+    /// fails.
+    pub(crate) fn discard_unsaved(&mut self) -> Result<(), FileError> {
+        if self.access == Access::ReadOnly {
+            return Err(FileError::ReadOnly);
+        }
+        self.doubtful = true;
+        self.live = self
+            .saved
+            .as_ref()
+            .map(SavedState::live)
+            .unwrap_or_default();
+        self.head = self.saved.as_ref().and_then(|saved| saved.head);
+        self.pending.clear();
+        self.strokes.clear();
+        self.stroke_ops = None;
+        self.batches.clear();
+        self.cut = None;
+        self.end = self.saved_end;
+        self.version = self.saved_version;
+        #[cfg(test)]
+        if let Some(left) = self.fail_cuts.checked_sub(1) {
+            self.fail_cuts = left;
+            return Err(io::Error::other("a cut failing, for the test").into());
+        }
+        self.file.set_len(self.end)?;
+        self.file.sync_all()?;
+        self.doubtful = false;
+        Ok(())
+    }
+
+    /// Tries again the cut a failed [`ProjectFile::discard_unsaved`] left to make; does nothing if
+    /// none is.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectFile::discard_unsaved`].
+    pub(crate) fn retry_discard(&mut self) -> Result<(), FileError> {
+        if self.doubtful {
+            self.discard_unsaved()?;
+        }
+        Ok(())
     }
 
     /// Appends a save point naming the tiles and bounds written so far, without syncing anything,
@@ -1774,6 +1965,8 @@ impl ProjectFile {
             batches,
             parent,
         });
+        self.saved_end = loc.offset + loc.len;
+        self.saved_version = self.version;
         self.deltas = match coverage {
             Coverage::Full => 0,
             Coverage::Delta => self.deltas + 1,
@@ -2014,6 +2207,38 @@ impl ProjectFile {
     /// the next [`ProjectFile::write_save_point`] before it writes anything.
     pub(crate) const fn fail_next_save(&mut self) {
         self.fail_next_save = true;
+    }
+
+    /// Makes the sync `at` of the next [`ProjectFile::save`] fail, `pages` saying what becomes of
+    /// everything past the last save point. A later sync succeeds, as the kernel's do.
+    pub(crate) const fn fail_next_sync(&mut self, at: SaveSync, pages: Pages) {
+        self.fail_next_sync = Some((at, pages));
+    }
+
+    /// Makes the next `count` cuts back to the last save point fail, leaving the file as it is.
+    pub(crate) const fn fail_cuts(&mut self, count: u32) {
+        self.fail_cuts = count;
+    }
+
+    /// Makes the next append of one record fail with half of it written.
+    pub(crate) const fn fail_next_append(&mut self) {
+        self.fail_appends = 1;
+    }
+
+    /// Fails as [`ProjectFile::fail_next_sync`] asked, if `at` is the sync it named.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Io`] if it is; [`FileError::TooLarge`] if the zeros can't be made.
+    fn fail_sync(&mut self, at: SaveSync) -> Result<(), FileError> {
+        let Some((_, pages)) = self.fail_next_sync.take_if(|(sync, _)| *sync == at) else {
+            return Ok(());
+        };
+        if pages == Pages::Lost {
+            let lost = usize::try_from(self.end - self.saved_end).or(Err(FileError::TooLarge))?;
+            self.file.write_all_at(&vec![0; lost], self.saved_end)?;
+        }
+        Err(io::Error::other("a sync failing, for the test").into())
     }
 
     /// Payload bytes of the last Index.
