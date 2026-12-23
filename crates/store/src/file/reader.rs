@@ -23,7 +23,10 @@ use crate::stamp::Stamp;
 /// Reads tiles of an open [`ProjectFile`](super::ProjectFile) from any thread.
 ///
 /// It reads at locations the owner looked up ([`ProjectFile::locate`](super::ProjectFile::locate)).
-/// The file is append-only while open, so a location stays valid. A reader doesn't keep the file
+/// Records are only ever appended while the file is open, so a location stays valid; but for one
+/// past the last save point of a project file, which a failed save cuts off
+/// ([`ProjectFile::discard_unsaved`](super::ProjectFile::discard_unsaved)), and which no reader is
+/// handed. A reader doesn't keep the file
 /// open: once its [`ProjectFile`](super::ProjectFile) is dropped, the file closes and its lock is
 /// released (after any read in flight, which holds the file for its duration), and reads fail with
 /// [`FileError::Closed`].

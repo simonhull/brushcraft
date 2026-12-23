@@ -4,6 +4,9 @@
 use std::time::Instant;
 
 use super::*;
+use crate::file::calls::{Call, made};
+use crate::file::{Pages, SaveSync};
+use crate::stroke_record::tests::wobbly;
 
 /// A project saved at `dir`'s `p.bcrf`, then edited by one stroke, with `map` following it.
 fn edited(dir: &TestDir, map: &mut CorrectionMap) -> Project {
@@ -291,12 +294,264 @@ fn a_save_that_failed_writes_what_was_copied_ahead_again() {
     project.file.as_mut().unwrap().fail_next_save();
     assert!(project.save().is_err(), "the project file fails");
     assert!(project.has_unsaved_edits(), "nothing is saved");
-    let failed = length(&path);
+    assert_eq!(length(&path), before, "back to the last save point");
     assert_saved(project.save());
-    let again = length(&path) - failed;
+    let again = length(&path) - before;
     assert!(again >= copied, "wrote {again} of the {copied} in doubt");
     project.close(false).unwrap();
     assert_project_file(&path, &map, "saved again");
+}
+
+/// Edits, copies ahead and saves with the sync `lost` failing and losing what it was to write,
+/// saves again, and asserts the project file opens with every tile.
+fn save_again_after_losing(lost: SaveSync) {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let mut project = edited(&dir, &mut map);
+    copy_all(&mut project);
+    project
+        .file
+        .as_mut()
+        .unwrap()
+        .fail_next_sync(lost, Pages::Lost);
+    assert!(project.save().is_err(), "the sync fails");
+    assert!(project.has_unsaved_edits(), "nothing is saved");
+    assert_saved(project.save());
+    project.close(false).unwrap();
+    assert_project_file(&path, &map, "saved again past the lost bytes");
+}
+
+#[test]
+fn a_save_made_again_after_its_records_sync_lost_them_opens_whole() {
+    save_again_after_losing(SaveSync::Records);
+}
+
+#[test]
+fn a_save_made_again_after_its_index_sync_lost_it_opens_whole() {
+    save_again_after_losing(SaveSync::Index);
+}
+
+/// As [`save_again_after_losing`], with a stroke record among what the sync `lost` loses: the
+/// project file opens with the edits and the record, once.
+fn save_a_stroke_again_after_losing(lost: SaveSync) {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let mut project = edited(&dir, &mut map);
+    let edits = random_edits(&project.store().working().mesh(), TOP, 60, 8);
+    let op = project.begin_stroke_and_wait().unwrap();
+    apply_dabs(project.store(), &mut map, &edits);
+    let record = wobbly(op, 30, 8);
+    project.end_stroke(&record).unwrap();
+    project
+        .file
+        .as_mut()
+        .unwrap()
+        .fail_next_sync(lost, Pages::Lost);
+    assert!(project.save().is_err(), "the sync fails");
+    assert_saved(project.save());
+    project.close(false).unwrap();
+    let file = ProjectFile::open(&path).unwrap();
+    let records: Vec<_> = file.strokes().map(Result::unwrap).collect();
+    assert_eq!(records, [record], "the stroke's record, once");
+    drop(file);
+    assert_project_file(&path, &map, "and its edits");
+}
+
+#[test]
+fn a_stroke_saved_again_after_the_records_sync_lost_it_opens_whole() {
+    save_a_stroke_again_after_losing(SaveSync::Records);
+}
+
+#[test]
+fn a_stroke_saved_again_after_the_index_sync_lost_it_opens_whole() {
+    save_a_stroke_again_after_losing(SaveSync::Index);
+}
+
+/// Overwrites `lost` of the file at `path` with zeros: what a power cut leaves of pages that never
+/// reached the disk.
+fn lose(path: &Path, lost: std::ops::Range<u64>) {
+    let mut bytes = fs::read(path).unwrap();
+    let lost = usize::try_from(lost.start).unwrap()..usize::try_from(lost.end).unwrap();
+    bytes[lost].fill(0);
+    fs::write(path, bytes).unwrap();
+}
+
+/// A save whose Index never reached the disk reads back whole while the page cache has it, so the
+/// project mustn't leave it for the next open to take for a save point.
+#[test]
+fn a_save_point_whose_sync_failed_is_gone_before_the_project_closes() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let mut project = edited(&dir, &mut map);
+    let saved = length(&path);
+    project
+        .file
+        .as_mut()
+        .unwrap()
+        .fail_next_sync(SaveSync::Index, Pages::Cached);
+    assert!(project.save().is_err(), "the sync fails");
+    project.close(false).unwrap();
+    // What is left of the failed save was never synced.
+    let never_synced = saved..length(&path);
+
+    let mut reopened = Project::open(&path, config(&dir)).unwrap();
+    let mut later = CorrectionMap::new();
+    stroke(&mut reopened, &mut later, 60, 9);
+    assert_saved(reopened.save());
+    reopened.close(false).unwrap();
+    lose(&path, never_synced);
+    assert_project_file(&path, &later, "the later save, on the last good one");
+}
+
+/// Edits and saves with the Index's sync failing, and the next `cuts` cuts back to the last save
+/// point too; returns the project and how long its file was as last saved.
+fn save_failing_to_cut(dir: &TestDir, map: &mut CorrectionMap, cuts: u32) -> (Project, u64) {
+    let path = dir.path("p.bcrf");
+    let mut project = edited(dir, map);
+    let saved = length(&path);
+    copy_all(&mut project);
+    let file = project.file.as_mut().unwrap();
+    file.fail_next_sync(SaveSync::Index, Pages::Lost);
+    file.fail_cuts(cuts);
+    let failed = project.save();
+    assert!(
+        matches!(failed, Err(ProjectError::Cache(CacheError::Save(_)))),
+        "the save's own error, not the cut's: {failed:?}"
+    );
+    assert!(length(&path) > saved, "the cut fails");
+    (project, saved)
+}
+
+/// Asserts that `calls` begin with a cut to `saved` bytes, synced, and only then a record written
+/// there.
+fn assert_cut_first(calls: &[(Call, bool)], saved: u64) {
+    assert!(
+        matches!(
+            calls,
+            [(Call::SetLen(len), true), (Call::Sync, true), (Call::Write { at, .. }, true), ..]
+                if (*len, *at) == (saved, saved)
+        ),
+        "a cut to {saved}, before anything is written: {:?}",
+        &calls[..calls.len().min(4)]
+    );
+}
+
+#[test]
+fn a_cut_that_failed_once_is_made_before_the_next_save() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 1);
+    let calls = made(&dir.path("p.bcrf"), || assert_saved(project.save()));
+    assert_cut_first(&calls, saved);
+    project.close(false).unwrap();
+    assert_project_file(&dir.path("p.bcrf"), &map, "cut, then saved again");
+}
+
+#[test]
+fn a_cut_that_failed_once_is_made_before_copying_ahead() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 1);
+    let calls = made(&dir.path("p.bcrf"), || {
+        assert!(copy_all(&mut project) > 1, "in slices again");
+    });
+    assert_cut_first(&calls, saved);
+    assert_saved(project.save());
+    project.close(false).unwrap();
+    assert_project_file(&dir.path("p.bcrf"), &map, "cut, then copied again");
+}
+
+/// Nothing is written while the cut fails, and the close makes it.
+#[test]
+fn a_cut_that_fails_until_the_close_is_made_then() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 3);
+    let doubtful = fs::read(&path).unwrap();
+    let ahead = project.save_ahead(Instant::now());
+    assert!(
+        matches!(ahead, Err(ProjectError::Store(FileError::Io(_)))),
+        "no slice before the cut: {ahead:?}"
+    );
+    let again = project.save();
+    assert!(
+        matches!(again, Err(ProjectError::Store(FileError::Io(_)))),
+        "no save before the cut: {again:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), doubtful, "nothing written");
+    assert!(project.has_unsaved_edits(), "still unsaved");
+    project.close(true).unwrap();
+    assert_eq!(length(&path), saved, "cut as it closed");
+    assert_project_file(&path, &CorrectionMap::new(), "as it was last saved");
+}
+
+#[test]
+fn a_cut_left_to_make_is_made_as_a_save_as_lets_the_file_go() {
+    let dir = TestDir::new();
+    let (old, new) = (dir.path("p.bcrf"), dir.path("other.bcrf"));
+    let mut map = CorrectionMap::new();
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 1);
+    assert_saved(project.save_as(&new));
+    assert_eq!(length(&old), saved, "the old file is cut");
+    project.close(false).unwrap();
+    assert_project_file(&new, &map, "the new file");
+    assert_project_file(&old, &CorrectionMap::new(), "the old one as last saved");
+}
+
+/// A slice whose write fails takes the slices before it with it, and the save copies them again.
+#[test]
+fn a_slice_that_fails_cuts_off_those_before_it() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let mut project = edited(&dir, &mut map);
+    let saved = length(&path);
+    while !matches!(
+        project.save_ahead(Instant::now()).unwrap(),
+        SaveAhead::Copying(_)
+    ) {}
+    assert!(length(&path) > saved, "a slice copied");
+    project.file.as_mut().unwrap().fail_next_append();
+    let failed = project.save_ahead(Instant::now());
+    assert!(
+        matches!(failed, Err(ProjectError::Cache(CacheError::Save(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(length(&path), saved, "back to the last save point");
+    copy_all(&mut project);
+    assert_saved(project.save());
+    project.close(false).unwrap();
+    assert_project_file(&path, &map, "copied again");
+}
+
+/// A save whose store couldn't move onto the save point it wrote keeps that save point.
+#[test]
+fn a_failure_after_the_save_point_is_written_keeps_it() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut map = CorrectionMap::new();
+    let mut project = edited(&dir, &mut map);
+    copy_all(&mut project);
+    let file = project.file.as_mut().unwrap();
+    // As a refused rebase leaves it.
+    drop(project.store.save_into(file).unwrap());
+    let point = file.last_save_point();
+    let written = fs::read(&path).unwrap();
+    file.discard_unsaved().unwrap();
+    assert_eq!(file.last_save_point(), point, "the save point written");
+    assert_eq!(fs::read(&path).unwrap(), written, "nothing dropped");
+    assert_saved(project.save());
+    project.close(false).unwrap();
+    assert_project_file(&path, &map, "saved again after it");
+    let reopened = ProjectFile::open(&path).unwrap();
+    assert!(
+        reopened.save_points().unwrap().contains(&point.unwrap()),
+        "the first is still a save point"
+    );
 }
 
 #[test]

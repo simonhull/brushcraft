@@ -11,6 +11,7 @@ use crate::fixture::{TOP, level, mesh, meta_for, roomy};
 use crate::index::SpatialIndex;
 use crate::pool::Budget;
 use crate::test_dir::TestDir;
+use crate::tiles::ReservedOp;
 use crate::{ProjectFile, Ray};
 
 /// A store over `mesh` in `dir`, with roomy pools.
@@ -648,4 +649,518 @@ fn positions_made_on_workers_are_kept_as_the_brush_s_and_go_with_its_tiles() {
     );
     assert_eq!(store.pen_down.brush.len(), rest.len());
     drop(pins);
+}
+
+/// A second store over `mesh` in `dir`, in file `name`, with roomy pools: where the tests make a
+/// tile's future, the corrections an earlier stroke will leave.
+fn other_store(dir: &TestDir, mesh: &Arc<BaseMesh>, name: &str) -> TileStore {
+    let file =
+        ProjectFile::create(&dir.path(name), meta_for(mesh), Arc::clone(mesh)).expect("a file");
+    TileStore::open(file, roomy()).expect("a store")
+}
+
+/// The store [`store_over`] makes and a second one, each pushed out around `centre`.
+///
+/// Both are pushed within `reach`: by `landed` the first, as its current op's stroke, which keeps
+/// the pen-down shapes of the tiles it pushes; by `future` the second, whose tiles the tests give
+/// a reserved op as its futures.
+fn landed_and_future(
+    dir: &TestDir,
+    mesh: &Arc<BaseMesh>,
+    (centre, reach): ((u32, u32), u32),
+    (landed, future): (f32, f32),
+) -> (TileStore, TileStore) {
+    let mut store = store_over(dir, mesh);
+    let mut ahead = other_store(dir, mesh, "future.bcp");
+    store.begin_op().expect("an op");
+    store
+        .keep_pen_down(&tiles_pushed(centre, reach))
+        .expect("kept");
+    push_out(&mut store, centre, reach, landed);
+    ahead.begin_op().expect("an op");
+    push_out(&mut ahead, centre, reach, future);
+    (store, ahead)
+}
+
+#[test]
+fn two_ops_keep_their_shapes_side_by_side_each_read_back_bit_for_bit() {
+    let mesh = mesh();
+    let centre = (126, 100);
+    let reached = tiles_pushed(centre, 3);
+    let (key, _, _) = tile_at(centre.0, centre.1);
+    let untouched = TestDir::new();
+    let mut before = store_over(&untouched, &mesh);
+    let at_pen_down = before.evaluate(key).expect("evaluates").to_vec();
+    let normals_at_pen_down = before.normals(key).expect("normals").to_vec();
+    let dir = TestDir::new();
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, 3), (0.05, 0.2));
+    let a = store.current_op().expect("an op");
+    let b = store.reserve_op().expect("reserved");
+    assert!(b.op() > a, "a reserved op comes after the current one");
+    assert_eq!(store.current_op(), Some(a), "and isn't current");
+    // The tile's own future first, its normals read and kept made of it: they read its
+    // neighbours as stored, until their futures come.
+    let own = ahead.correction(key).expect("corrections").to_tile();
+    store
+        .install_pen_down_of(&b, key, own, Some(a))
+        .expect("installed");
+    drop(
+        store
+            .read_pen_down_of(&b)
+            .expect("reserved here")
+            .pen_down_normals(key)
+            .expect("normals")
+            .to_vec(),
+    );
+    for &tile in &reached {
+        let future = ahead.correction(tile).expect("corrections").to_tile();
+        store
+            .install_pen_down_of(&b, tile, future, Some(a))
+            .expect("installed");
+    }
+    let future = ahead.evaluate(key).expect("evaluates").to_vec();
+    let future_normals = ahead.normals(key).expect("normals").to_vec();
+
+    assert_eq!(
+        store.pen_down_tiles(),
+        reached.len(),
+        "the current op's own"
+    );
+    assert_eq!(
+        bits(store.pen_down_positions(key).expect("reads")),
+        bits(&at_pen_down),
+        "the current op reads its own pen-down shape"
+    );
+    {
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        assert_eq!(reading.pen_down_tiles(), reached.len(), "the reserved op's");
+        assert_eq!(
+            bits(reading.pen_down_positions(key).expect("reads")),
+            bits(&future),
+            "the reserved op reads its future"
+        );
+        assert_eq!(
+            bits(reading.pen_down_normals(key).expect("normals")),
+            bits(&future_normals),
+            "and its normals, every tile they read at its future"
+        );
+    }
+    assert_eq!(
+        bits(store.pen_down_positions(key).expect("reads")),
+        bits(&at_pen_down),
+        "the current op's again once the reading ends"
+    );
+    assert_eq!(
+        bits(store.pen_down_normals(key).expect("normals")),
+        bits(&normals_at_pen_down)
+    );
+    store.drop_reserved_op(b);
+}
+
+#[test]
+fn a_tile_a_reserved_op_has_no_shape_of_reads_as_stored() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let centre = (126, 100);
+    let reached = tiles_pushed(centre, 6);
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, 6), (0.05, 0.2));
+    let (key, other) = (reached[0], reached[1]);
+    let stored = store.evaluate(other).expect("evaluates").to_vec();
+    let at_pen_down = store.pen_down_positions(other).expect("reads").to_vec();
+    assert_ne!(
+        bits(&stored),
+        bits(&at_pen_down),
+        "the current op changed it"
+    );
+    let b = store.reserve_op().expect("reserved");
+    let future = ahead.correction(key).expect("corrections").to_tile();
+    let a = store.current_op();
+    store
+        .install_pen_down_of(&b, key, future, a)
+        .expect("installed");
+    let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+    assert!(reading.pen_down_shape(&other).is_none(), "no shape of it");
+    assert_eq!(
+        bits(reading.pen_down_positions(other).expect("reads")),
+        bits(&stored),
+        "read as the store has it now, not at the current op's pen-down"
+    );
+    drop(reading);
+    store.drop_reserved_op(b);
+}
+
+#[test]
+fn releasing_one_op_s_shapes_leaves_the_other_s() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let centre = (126, 100);
+    let reached = tiles_pushed(centre, 6);
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, 6), (0.05, 0.2));
+    let opened = store.budget.limit();
+    let key = reached[0];
+    let future = ahead.evaluate(key).expect("evaluates").to_vec();
+    let b = store.reserve_op().expect("reserved");
+    let corrections = ahead.correction(key).expect("corrections").to_tile();
+    let a = store.current_op();
+    store
+        .install_pen_down_of(&b, key, corrections, a)
+        .expect("installed");
+    drop(store.pin(&reached).expect("pinned"));
+    let both = store.pen_down_bytes();
+    assert!(
+        both >= (reached.len() + 1) * 26_886,
+        "both ops' shapes counted: {both} bytes"
+    );
+    assert_eq!(store.budget.limit(), opened - both, "both withheld");
+
+    store.end_op();
+    assert_eq!(store.current_op(), None, "the current op ended");
+    assert_eq!(store.pen_down_tiles(), 0, "its shapes went");
+    let left = store.pen_down_bytes();
+    assert!(
+        (26_886..both).contains(&left),
+        "the reserved op's stay: {left}"
+    );
+    {
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        assert_eq!(
+            bits(reading.pen_down_positions(key).expect("reads")),
+            bits(&future),
+            "the reserved op's shape, untouched"
+        );
+    }
+    store.drop_reserved_op(b);
+    assert_eq!(store.pen_down_bytes(), 0, "every shape gone");
+    assert_eq!(store.budget.limit(), opened, "given back");
+
+    // The other way round: a reserved op's shapes go, the current op's stay.
+    store.begin_op().expect("the next stroke");
+    store.keep_pen_down(&reached).expect("kept");
+    let kept = store.pen_down_bytes();
+    let c = store.reserve_op().expect("reserved");
+    let c_future = ahead.correction(key).expect("corrections").to_tile();
+    store
+        .install_pen_down_of(&c, key, c_future, None)
+        .expect("installed");
+    store.drop_reserved_op(c);
+    assert_eq!(
+        store.pen_down_tiles(),
+        reached.len(),
+        "the current op's stay"
+    );
+    assert_eq!(store.pen_down_bytes(), kept);
+}
+
+#[test]
+fn open_strokes_past_their_share_are_refused_until_one_ends() {
+    let mesh = mesh();
+    let fresh = TestDir::new();
+    let plain = store_over(&fresh, &mesh);
+    assert_eq!(
+        plain.open_strokes_share(),
+        crate::tiles::config::OPEN_STROKES_SHARE * plain.pools_budget(),
+        "what a restore may hold of one stroke, so many times"
+    );
+    drop(plain);
+    let dir = TestDir::new();
+    let centre = (126, 100);
+    let reached = tiles_pushed(centre, 6);
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, 6), (0.05, 0.2));
+    let shape = PenDownShape::bytes_of(reached[0].side()) + ENTRY_BYTES;
+    let held = store.pen_down_bytes();
+    store.hooks.open_strokes_share = Some(held + shape);
+    let b = store.reserve_op().expect("room for another stroke");
+    let mut future = |tile: TileKey| ahead.correction(tile).expect("corrections").to_tile();
+    store
+        .install_pen_down_of(&b, reached[0], future(reached[0]), None)
+        .expect("one shape fits");
+    let refused = store.install_pen_down_of(&b, reached[1], future(reached[1]), None);
+    assert!(
+        matches!(
+            refused,
+            Err(CacheError::OpenStrokesFull { held: h, share: s })
+                if h == held + shape && s == held + shape
+        ),
+        "{refused:?}"
+    );
+    let reading = store.read_pen_down_of(&b).expect("reserved here");
+    assert_eq!(
+        reading.pen_down_tiles(),
+        1,
+        "nothing kept of the refused one"
+    );
+    drop(reading);
+    let next = store.reserve_op();
+    assert!(
+        matches!(next, Err(CacheError::OpenStrokesFull { .. })),
+        "no room for a third: {next:?}"
+    );
+    store.drop_reserved_op(b);
+    let again = store.reserve_op().expect("room again once one has gone");
+    store.drop_reserved_op(again);
+}
+
+#[test]
+fn a_reserved_op_s_raycast_hits_its_future_where_the_index_keeps_its_box() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let top = Level::new(TOP).expect("a level");
+    let centre = (128, 128);
+    let reach = 20;
+    let reached = tiles_pushed(centre, reach);
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, reach), (-0.3, 0.3));
+    let mut index = SpatialIndex::build(&mut store, top, |_, _| {}).expect("an index");
+    let ahead_index = SpatialIndex::build(&mut ahead, top, |_, _| {}).expect("an index");
+    let b = store.reserve_op().expect("reserved");
+    let a = store.current_op();
+    for &tile in &reached {
+        let future = ahead.correction(tile).expect("corrections").to_tile();
+        store
+            .install_pen_down_of(&b, tile, future, a)
+            .expect("installed");
+    }
+    index.refit(&mut store, &reached).expect("refitted");
+    let (key, li, lj) = tile_at(centre.0, centre.1);
+    let at = usize::try_from(lj * key.side() + li).expect("an index");
+    let target = *ahead
+        .evaluate(key)
+        .expect("evaluates")
+        .get(at)
+        .expect("a vertex");
+    let origin = target * 3.0;
+    for k in 0..64_u16 {
+        let angle = f32::from(k) * 0.4;
+        let aim = target + Vec3::new(angle.cos(), angle.sin(), 0.5 * angle.cos()) * 0.05;
+        let ray = Ray::new(origin, aim - origin).expect("a ray");
+        let expected = ahead_index
+            .raycast_triangle(&mut ahead, &ray)
+            .expect("casts");
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        let fast = index.raycast_pen_down(&mut reading, &ray).expect("casts");
+        let slow = index
+            .raycast_pen_down_exhaustive(&mut reading, &ray)
+            .expect("casts");
+        assert_eq!(fast, slow, "ray {k}: the oracle agrees");
+        assert_eq!(
+            fast.map(|hit| (hit.key, hit.i, hit.j, hit.second, hit.t.to_bits())),
+            expected.map(|hit| (hit.key, hit.i, hit.j, hit.second, hit.t.to_bits())),
+            "ray {k}: where the surface will be"
+        );
+    }
+    store.drop_reserved_op(b);
+}
+
+/// A store whose current op pushed out around a seam, a second store pushed further, and an op
+/// reserved on the first with the futures of the tiles pushed: the setting of the reading tests.
+fn reserved_with_futures(dir: &TestDir) -> (TileStore, TileStore, ReservedOp, Vec<TileKey>) {
+    let mesh = mesh();
+    let centre = (126, 100);
+    let reached = tiles_pushed(centre, 3);
+    let (mut store, mut ahead) = landed_and_future(dir, &mesh, (centre, 3), (0.05, 0.2));
+    let b = store.reserve_op().expect("reserved");
+    let a = store.current_op();
+    for &tile in &reached {
+        let future = ahead.correction(tile).expect("corrections").to_tile();
+        store
+            .install_pen_down_of(&b, tile, future, a)
+            .expect("installed");
+    }
+    (store, ahead, b, reached)
+}
+
+#[test]
+fn a_panic_through_a_reading_gives_the_current_op_s_shapes_back() {
+    let dir = TestDir::new();
+    let (mut store, _, b, reached) = reserved_with_futures(&dir);
+    let key = reached[0];
+    let own = store.pen_down_positions(key).expect("reads").to_vec();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reading = store.read_pen_down_of(&b).expect("reserved here");
+        assert_eq!(reading.reading_op(), Some(b.op()));
+        panic!("a brush fails while it reads");
+    }));
+    assert!(unwound.is_err(), "it panicked");
+    assert_eq!(store.reading_op(), None, "the reading ended");
+    assert_eq!(
+        bits(store.pen_down_positions(key).expect("reads")),
+        bits(&own),
+        "the current op's shapes are read again"
+    );
+    store.drop_reserved_op(b);
+}
+
+#[test]
+fn readings_nest_each_giving_back_what_it_replaced() {
+    let dir = TestDir::new();
+    let (mut store, mut ahead, b, reached) = reserved_with_futures(&dir);
+    let key = reached[0];
+    let own = store.pen_down_positions(key).expect("reads").to_vec();
+    let future = ahead.evaluate(key).expect("evaluates").to_vec();
+    let c = store.reserve_op().expect("reserved");
+    {
+        let mut of_b = store.read_pen_down_of(&b).expect("reserved here");
+        {
+            let mut current = of_b.read_pen_down();
+            assert_eq!(current.reading_op(), None);
+            assert_eq!(
+                bits(current.pen_down_positions(key).expect("reads")),
+                bits(&own),
+                "the current op's, inside B's reading"
+            );
+        }
+        {
+            let of_c = of_b.read_pen_down_of(&c).expect("reserved here");
+            assert_eq!(of_c.reading_op(), Some(c.op()));
+            assert!(of_c.pen_down_shape(&key).is_none(), "C has no shapes");
+        }
+        {
+            let again = of_b.read_pen_down_of(&b).expect("reserved here");
+            assert_eq!(again.reading_op(), Some(b.op()), "the same reading");
+        }
+        assert_eq!(of_b.reading_op(), Some(b.op()), "B's again");
+        assert_eq!(
+            bits(of_b.pen_down_positions(key).expect("reads")),
+            bits(&future)
+        );
+    }
+    assert_eq!(store.reading_op(), None);
+    assert_eq!(
+        bits(store.pen_down_positions(key).expect("reads")),
+        bits(&own)
+    );
+    store.drop_reserved_op(b);
+    store.drop_reserved_op(c);
+}
+
+#[test]
+fn a_future_installed_through_a_reading_of_its_op_is_read_at_once() {
+    let dir = TestDir::new();
+    let (mut store, mut ahead, b, _) = reserved_with_futures(&dir);
+    let far = tile_at(10, 200).0;
+    let corrections = ahead.correction(far).expect("corrections").to_tile();
+    let a = store.current_op();
+    {
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        let added = reading.take_pen_down_added();
+        reading
+            .install_pen_down_of(&b, far, corrections, a)
+            .expect("installed");
+        assert_eq!(reading.reading_op(), Some(b.op()), "still B's reading");
+        assert!(reading.pen_down_shape(&far).is_some(), "read at once");
+        assert_eq!(
+            reading.take_pen_down_added(),
+            vec![far],
+            "the tile to refit, after those before ({})",
+            added.len()
+        );
+    }
+    assert!(store.pen_down_shape(&far).is_none(), "not the current op's");
+    store.drop_reserved_op(b);
+}
+
+#[test]
+fn a_write_through_a_reading_of_a_reserved_op_is_refused() {
+    let dir = TestDir::new();
+    let (mut store, mut ahead, b, reached) = reserved_with_futures(&dir);
+    let far = tile_at(10, 200).0;
+    let corrections = ahead.correction(far).expect("corrections").to_tile();
+    let refused = |got: &Result<(), CacheError>| {
+        matches!(
+            got,
+            Err(CacheError::Internal(Invariant::ReadingReserved(op))) if *op == b.op()
+        )
+    };
+    {
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        let kept = reading.keep_pen_down(&[far]);
+        assert!(refused(&kept), "keep_pen_down: {kept:?}");
+        let taken = reading.keep_pen_down_taken(&[far], []);
+        assert!(refused(&taken), "keep_pen_down_taken: {taken:?}");
+        let installed = reading.install_pen_down(far, corrections, None);
+        assert!(refused(&installed), "install_pen_down: {installed:?}");
+        let edit = reading.set_correction(far.face(), far.level(), 3, 3, Vec3::ZERO);
+        assert!(refused(&edit), "an edit: {edit:?}");
+        let begun = reading.begin_op().map(drop);
+        assert!(refused(&begun), "begin_op: {begun:?}");
+        assert_eq!(reading.pen_down_tiles(), reached.len(), "B's untouched");
+    }
+    assert_eq!(store.pen_down_tiles(), reached.len(), "A's untouched");
+    store.drop_reserved_op(b);
+}
+
+#[test]
+fn a_reading_forgotten_inside_another_is_ended_with_it() {
+    let dir = TestDir::new();
+    let (mut store, _, b, reached) = reserved_with_futures(&dir);
+    let key = reached[0];
+    let own = store.pen_down_positions(key).expect("reads").to_vec();
+    let c = store.reserve_op().expect("reserved");
+    {
+        let mut of_b = store.read_pen_down_of(&b).expect("reserved here");
+        let _forgotten =
+            std::mem::ManuallyDrop::new(of_b.read_pen_down_of(&c).expect("reserved here"));
+        assert_eq!(
+            of_b.reading_op(),
+            Some(c.op()),
+            "the forgotten one reads on"
+        );
+    }
+    assert_eq!(store.reading_op(), None, "the outer reading ended both");
+    assert_eq!(
+        bits(store.pen_down_positions(key).expect("reads")),
+        bits(&own),
+        "the current op's shapes are read again"
+    );
+    let both = vec![b.op(), c.op()];
+    store.end_op();
+    assert_eq!(store.drop_reserved_op(b), both, "nothing is left reading");
+    store.drop_reserved_op(c);
+}
+
+#[test]
+#[should_panic(expected = "a reserved op's pen-down shapes are read")]
+fn releasing_the_current_op_s_shapes_through_a_reading_is_refused() {
+    let dir = TestDir::new();
+    let (mut store, _, b, _) = reserved_with_futures(&dir);
+    let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+    reading.release_pen_down();
+}
+
+#[test]
+fn installing_a_future_remakes_only_the_normals_that_read_it() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let centre = (126, 100);
+    let (left, right) = (tile_at(120, 100).0, tile_at(130, 100).0);
+    let far = tile_at(10, 200).0;
+    let (mut store, mut ahead) = landed_and_future(&dir, &mesh, (centre, 3), (0.05, 0.2));
+    let b = store.reserve_op().expect("reserved");
+    let a = store.current_op();
+    let mut future = |tile: TileKey| ahead.correction(tile).expect("corrections").to_tile();
+    for tile in [left, far] {
+        store
+            .install_pen_down_of(&b, tile, future(tile), a)
+            .expect("installed");
+    }
+    {
+        let mut reading = store.read_pen_down_of(&b).expect("reserved here");
+        reading.pen_down_normals(left).expect("normals");
+        reading.pen_down_normals(far).expect("normals");
+        assert!(reading.pen_down.normals.contains_key(&left));
+        assert!(reading.pen_down.normals.contains_key(&far));
+    }
+    store
+        .install_pen_down_of(&b, right, future(right), a)
+        .expect("installed");
+    let reading = store.read_pen_down_of(&b).expect("reserved here");
+    assert!(
+        !reading.pen_down.normals.contains_key(&left),
+        "the left tile's normals read the right one: made again"
+    );
+    assert!(
+        reading.pen_down.normals.contains_key(&far),
+        "the far tile's don't: kept"
+    );
+    drop(reading);
+    store.drop_reserved_op(b);
 }

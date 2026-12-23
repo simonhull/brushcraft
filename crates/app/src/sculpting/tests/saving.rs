@@ -324,9 +324,10 @@ fn a_stroke_begun_as_a_save_writes_waits_for_it() {
     owner.close().expect("closed");
 }
 
-/// A stroke waiting for the one before it when Ctrl+S comes was drawn before it: it's in the save.
+/// A stroke begun over the one before it, still landing, when Ctrl+S comes was drawn before it:
+/// it's in the save.
 #[test]
-fn a_stroke_waiting_behind_another_at_ctrl_s_is_in_the_save() {
+fn a_stroke_begun_over_another_at_ctrl_s_is_in_the_save() {
     let dir = TestDir::new();
     let mut owner = slow_owner(&dir);
     run(&mut owner, 10_000);
@@ -334,7 +335,11 @@ fn a_stroke_waiting_behind_another_at_ctrl_s_is_in_the_save() {
     run(&mut owner, 1);
     queue(&mut owner, stroke(((150.0, 80.0), (170.0, 120.0)), 6));
     run(&mut owner, 1);
-    assert!(!owner.brush().deferred.is_empty(), "the second waits");
+    assert_eq!(
+        owner.brush().strokes.len(),
+        2,
+        "the second began over the first"
+    );
     owner.request_save(Instant::now());
     finish_save(&mut owner);
     assert!(!owner.project().has_unsaved_edits());
@@ -881,8 +886,8 @@ fn a_stroke_while_finishing_stays_out_of_the_save_and_the_window_stays() {
     owner.close().expect("closed");
 }
 
-/// The frame loop over a saved project in `dir`, with a stroke half landed, the pen still on it, a
-/// second waiting and a sample held over: all that a brush can hold at once.
+/// The frame loop over a saved project in `dir`, with a stroke half landed, a second begun over
+/// it, the pen still on that, and a sample held over: all that a brush can hold at once.
 fn holding_everything(dir: &TestDir) -> Owner<Sculpting, NoUploads> {
     let mut owner = slow_owner(dir);
     run(&mut owner, 10_000);
@@ -893,7 +898,7 @@ fn holding_everything(dir: &TestDir) -> Owner<Sculpting, NoUploads> {
     let second = stroke(((150.0, 80.0), (170.0, 120.0)), 6);
     queue(&mut owner, second.clone());
     run(&mut owner, 1);
-    assert!(!owner.brush().deferred.is_empty(), "the second waits");
+    assert_eq!(owner.brush().strokes.len(), 2, "the second began over it");
     let held = second.first().copied();
     owner.brush_mut().held.push(held);
     assert!(owner.brush().under_way(), "the first is under way");
@@ -1213,12 +1218,150 @@ fn save_on_a_large_backlog_lets_the_window_go_before_any_dab_lands() {
     );
 }
 
+/// The frame loop over a saved project in `dir` with a chain under way.
+///
+/// Its brush lands a dab at a time, its sample times counted from `epoch`: a stroke along
+/// [`ACROSS`] shown and none of it landed, and a second begun over it, its pen lifted too.
+fn chain_owner(dir: &TestDir, epoch: Instant) -> Owner<Sculpting, NoUploads> {
+    let mut owner = owner_of(
+        saved_project(dir),
+        |project| {
+            Sculpting::new(project)
+                .with_cost(DabCost::one_at_a_time())
+                .with_epoch(epoch)
+        },
+        setup(),
+    );
+    run(&mut owner, 10_000);
+    queue(&mut owner, stroke(ACROSS, 12));
+    run(&mut owner, 1);
+    queue(&mut owner, stroke(((150.0, 80.0), (170.0, 120.0)), 6));
+    run(&mut owner, 1);
+    assert_eq!(owner.brush().strokes.len(), 2, "the second began over it");
+    assert!(!owner.brush().pen_down(), "its pen has lifted");
+    owner
+}
+
+/// Save on the close bar while a chain lands: the window goes, and the finisher saves every dab.
+///
+/// Both strokes' dabs are journalled, the later one's after the earlier, which a restore takes in
+/// turn, so the window goes before any dab lands, and the finisher lands them in order and saves
+/// them, bit for bit what a save waited for in the window holds.
+#[test]
+fn a_stroke_begun_over_the_landing_finishes_unseen_with_every_dab() {
+    let epoch = Instant::now();
+    let dir = TestDir::new();
+    let mut owner = chain_owner(&dir, epoch);
+    let backlog = owner.landing();
+    let now = Instant::now();
+    assert_eq!(owner.ask_close(now), CloseAnswer::Asked);
+    assert!(owner.key(UiKey::Enter, now), "Save");
+    let began = Instant::now();
+    let mut asked = None;
+    while asked.is_none() {
+        if owner.save_step() == SaveStep::Waiting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run(&mut owner, 1);
+        asked = owner.take_request();
+        assert!(began.elapsed() < Duration::from_secs(60), "it ends");
+    }
+    assert_eq!(asked, Some(WindowRequest::Finish), "the window goes first");
+    assert_eq!(owner.landing(), backlog, "nothing waited for the landing");
+    assert!(owner.project().flushed(), "every dab placed is durable");
+    owner
+        .finish_unseen(|summary, body| panic!("{summary}: {body}"))
+        .expect("finished");
+    assert_eq!(records_on_disk(&dir), 2, "both strokes");
+    assert_eq!(recovery_files(&dir), 0, "saved, the recovery file gone");
+
+    let waited_dir = TestDir::new();
+    let mut waited = chain_owner(&waited_dir, epoch);
+    waited.request_save(Instant::now());
+    finish_save(&mut waited);
+    waited.close().expect("closed");
+    assert_eq!(
+        tiles_on_disk(&dir),
+        tiles_on_disk(&waited_dir),
+        "bit for bit"
+    );
+}
+
+/// An earlier stroke that drops dabs takes the strokes begun over it with it: one drop, said once,
+/// by the save after it, which holds the rest of the work.
+#[test]
+fn a_chain_whose_first_drops_dabs_is_said_once_by_the_save() {
+    let dir = TestDir::new();
+    let mut owner = chain_owner(&dir, Instant::now());
+    owner.brush_mut().knob = Knob::LandingFails;
+    let began = Instant::now();
+    while owner.brush().stroking() {
+        run(&mut owner, 1);
+        assert!(began.elapsed() < Duration::from_secs(60), "they end");
+    }
+    owner.brush_mut().knob = Knob::None;
+    assert_eq!(
+        owner.brush().drops(),
+        1,
+        "one drop, for every stroke of the chain"
+    );
+    owner.request_save(Instant::now());
+    finish_save(&mut owner);
+    let bar = owner.bar().expect("the save says so");
+    assert_eq!(bar.title(), "A stroke didn't finish");
+    assert_eq!(bar.details(), ["The rest of your work was saved."]);
+    // Told: a stroke and a save after it are a stroke and a save.
+    queue(&mut owner, stroke(((140.0, 90.0), (180.0, 90.0)), 8));
+    run(&mut owner, 10_000);
+    owner.brush_mut().cost = DabCost::default();
+    let landing = Instant::now();
+    while owner.brush().stroking() {
+        run(&mut owner, 1);
+        assert!(landing.elapsed() < Duration::from_secs(60), "it lands");
+    }
+    owner.request_save(Instant::now());
+    finish_save(&mut owner);
+    assert_eq!(owner.saving_succeeded(), Some(true), "said once");
+    owner.close().expect("closed");
+}
+
+/// [`slow_owner`] whose strokes never begin over one still landing: each waits for it, as past
+/// the open strokes' share ([`Begin::Waits`]).
+fn waiting_owner(dir: &TestDir) -> Owner<Sculpting, NoUploads> {
+    let mut owner = slow_owner(dir);
+    owner.brush_mut().knob = Knob::WaitsOverLanding;
+    owner
+}
+
+/// A stroke waiting for the one before it when Ctrl+S comes was drawn before it: it's in the save.
+#[test]
+fn a_stroke_waiting_behind_another_at_ctrl_s_is_in_the_save() {
+    let dir = TestDir::new();
+    let mut owner = waiting_owner(&dir);
+    run(&mut owner, 10_000);
+    queue(&mut owner, stroke(ACROSS, 12));
+    run(&mut owner, 1);
+    queue(&mut owner, stroke(((150.0, 80.0), (170.0, 120.0)), 6));
+    run(&mut owner, 1);
+    assert!(!owner.brush().deferred.is_empty(), "the second waits");
+    assert_eq!(
+        owner.brush().deferred_in_save().count(),
+        owner.brush().deferred.len(),
+        "all of it in the save"
+    );
+    owner.request_save(Instant::now());
+    finish_save(&mut owner);
+    assert!(!owner.project().has_unsaved_edits());
+    owner.close().expect("closed");
+    assert_eq!(records_on_disk(&dir), 2, "both strokes");
+}
+
 /// A stroke waiting behind the landing is pen samples, not journalled dabs, so no journal holds it:
 /// Save waits in the window until both strokes are saved, and never lets the window go first.
 #[test]
 fn a_stroke_waiting_behind_the_landing_keeps_the_window_until_it_is_saved() {
     let dir = TestDir::new();
-    let mut owner = slow_owner(&dir);
+    let mut owner = waiting_owner(&dir);
     run(&mut owner, 10_000);
     queue(&mut owner, stroke(ACROSS, 12));
     run(&mut owner, 1);
@@ -1228,7 +1371,7 @@ fn a_stroke_waiting_behind_the_landing_keeps_the_window_until_it_is_saved() {
         !owner.brush().deferred.is_empty(),
         "the second waits, whole"
     );
-    assert!(!owner.brush().pen_down(), "its pen has lifted");
+    assert!(owner.brush().unplaced_for_save() > 0, "unplaced samples");
     let now = Instant::now();
     assert_eq!(owner.ask_close(now), CloseAnswer::Asked);
     assert!(owner.key(UiKey::Enter, now), "Save");
@@ -1247,4 +1390,98 @@ fn a_stroke_waiting_behind_the_landing_keeps_the_window_until_it_is_saved() {
     owner.close().expect("closed");
     assert_eq!(records_on_disk(&dir), 2, "both strokes");
     assert_eq!(recovery_files(&dir), 0, "nothing unsaved");
+}
+
+/// [`holding_everything`] with the second stroke waiting behind the first ([`Begin::Waits`]).
+///
+/// A stroke half landed, the pen still on it, a second waiting, unplaced, and a sample held over.
+fn holding_everything_waiting(dir: &TestDir) -> Owner<Sculpting, NoUploads> {
+    let mut owner = waiting_owner(dir);
+    run(&mut owner, 10_000);
+    let mut open = stroke(ACROSS, 12);
+    open.pop();
+    queue(&mut owner, open);
+    run(&mut owner, 1);
+    let second = stroke(((150.0, 80.0), (170.0, 120.0)), 6);
+    queue(&mut owner, second.clone());
+    run(&mut owner, 1);
+    assert!(!owner.brush().deferred.is_empty(), "the second waits");
+    owner.brush_mut().held.push(second.first().copied());
+    assert!(owner.brush().under_way(), "the first is under way");
+    assert!(owner.landing() > 1, "and there's plenty held");
+    owner
+}
+
+#[test]
+fn abandoning_forgets_a_waiting_stroke_and_what_is_held() {
+    let dir = TestDir::new();
+    let mut owner = holding_everything_waiting(&dir);
+    let before = positions(owner.project());
+    owner.brush_mut().abandon();
+    assert_eq!(owner.landing(), 0, "nothing is held");
+    assert!(!owner.brush().stroking(), "no stroke is open");
+    owner.expose();
+    run(&mut owner, 10_000);
+    assert_eq!(positions(owner.project()), before, "no tile changed");
+    owner.discard().expect("discarded");
+}
+
+#[test]
+fn discard_with_a_stroke_waiting_leaves_the_saved_tiles() {
+    let dir = TestDir::new();
+    let owner = holding_everything_waiting(&dir);
+    let saved = tiles_on_disk(&dir);
+    owner.discard().expect("discarded");
+    assert_eq!(recovery_files(&dir), 0, "the work is gone, as asked");
+    assert_eq!(tiles_on_disk(&dir), saved, "the project is as it was saved");
+}
+
+/// Samples waiting for futures are in the save of a close.
+///
+/// A stroke over one still landing whose futures can't be had keeps its samples waiting: Save at
+/// the close lands the first, places them on the second's own surface, and saves both, the window
+/// kept until then.
+#[test]
+fn samples_waiting_for_futures_are_in_the_save_of_a_close() {
+    let dir = TestDir::new();
+    let mut owner = slow_owner(&dir);
+    run(&mut owner, 10_000);
+    queue(&mut owner, stroke(ACROSS, 12));
+    run(&mut owner, 1);
+    let second = stroke(((150.0, 80.0), (170.0, 120.0)), 6);
+    let (early, late) = second.split_at(2);
+    queue(&mut owner, early.to_vec());
+    run(&mut owner, 1);
+    assert_eq!(
+        owner.brush().strokes.len(),
+        2,
+        "the second began over the first"
+    );
+    owner.brush_mut().knob = Knob::FuturesFail;
+    queue(&mut owner, late.to_vec());
+    run(&mut owner, 1);
+    assert!(!owner.brush().deferred.is_empty(), "its samples wait");
+    let now = Instant::now();
+    assert_eq!(owner.ask_close(now), CloseAnswer::Asked);
+    assert!(owner.key(UiKey::Enter, now), "Save");
+    let began = Instant::now();
+    let mut asked = None;
+    while asked.is_none() {
+        if owner.save_step() == SaveStep::Waiting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run(&mut owner, 1);
+        asked = owner.take_request();
+        assert!(began.elapsed() < Duration::from_secs(60), "it ends");
+    }
+    assert_eq!(asked, Some(WindowRequest::Exit), "saved in the window");
+    assert_eq!(owner.landing(), 0, "both landed first");
+    assert_eq!(owner.brush().error(), None);
+    owner.close().expect("closed");
+    assert_eq!(records_on_disk(&dir), 2, "both strokes");
+    let file = ProjectFile::open(&copy_on_disk(&dir)).expect("it opens");
+    let read = file.strokes().map(|record| record.expect("a record"));
+    let records: Vec<StrokeRecord> = read.collect();
+    let counts: Vec<usize> = records.iter().map(StrokeRecord::len).collect();
+    assert_eq!(counts, [13, 7], "every sample of both, once");
 }

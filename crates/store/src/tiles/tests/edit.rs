@@ -615,3 +615,265 @@ fn a_correction_too_large_to_store_is_the_caller_s_error() {
     drop(guard);
     assert!(store.unsaved.is_empty(), "nothing was written");
 }
+
+/// The ops of the edits on `store`'s feed since the last call, each once.
+fn ops_edited(store: &mut TileStore) -> BTreeSet<OpId> {
+    let drained = store.feed.drain(store.save_consumer);
+    drained.into_iter().map(|(_, op)| op).collect()
+}
+
+/// Ops reserved one after another come in that order, each after the op current as they are
+/// reserved, which stays current.
+#[test]
+fn ops_reserved_in_order_are_ordered_after_the_current_op() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    let first = store.reserve_op().unwrap();
+    assert_eq!(store.current_op(), None, "reserving begins nothing");
+    store.drop_reserved_op(first);
+    let current = store.begin_op().unwrap();
+    let reserved: Vec<ReservedOp> = (0..3).map(|_| store.reserve_op().unwrap()).collect();
+    let ops: Vec<OpId> = reserved.iter().map(ReservedOp::op).collect();
+    assert!(ops.is_sorted(), "{ops:?}");
+    assert!(
+        ops.windows(2).all(|pair| pair[0] != pair[1]),
+        "each its own: {ops:?}"
+    );
+    assert!(ops[0] > current, "after the current op");
+    assert_eq!(store.current_op(), Some(current), "which stays current");
+    for token in reserved {
+        store.drop_reserved_op(token);
+    }
+}
+
+/// A reserved op isn't current: edits go to the current op, and once it has ended they are
+/// refused, as is a new op, until the oldest reserved op begins, which only it may and only
+/// then.
+#[test]
+fn a_reserved_op_takes_no_edit_until_it_begins_after_the_current_op_ends() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    let key = tiles(&mesh, TOP, TOP)[0];
+    let region = Region::of_tile(&key);
+    let (column, row) = (region.x0() + 5, region.y0() + 5);
+    let set = |on: &mut TileStore, height: f32| {
+        let lift = Vec3::new(0.0, 0.0, height);
+        on.set_correction(key.face(), key.level(), column, row, lift)
+    };
+    let a = store.begin_op().unwrap();
+    let b = store.reserve_op().unwrap();
+    let c = store.reserve_op().unwrap();
+    set(&mut store, 0.01).unwrap();
+    assert_eq!(ops_edited(&mut store), BTreeSet::from([a]), "edits are A's");
+
+    let early = store.begin_reserved_op(b).unwrap_err();
+    assert!(
+        matches!(early.error(), CacheError::OpBegun(op) if *op == a),
+        "A hasn't ended: {early:?}"
+    );
+    let b_back = early.into_reserved();
+    store.end_op();
+    let edit = set(&mut store, 0.02);
+    assert!(
+        matches!(edit, Err(CacheError::OpReserved(op)) if op == b_back.op()),
+        "no op is current, and a new one would pass B: {edit:?}"
+    );
+    let fresh = store.begin_op();
+    assert!(
+        matches!(fresh, Err(CacheError::OpReserved(op)) if op == b_back.op()),
+        "nor may a new op begin: {fresh:?}"
+    );
+    let resumed = store.resume_op(a);
+    assert!(
+        matches!(resumed, Err(CacheError::OpReserved(op)) if op == b_back.op()),
+        "nor an op resume: {resumed:?}"
+    );
+    let out_of_turn = store.begin_reserved_op(c).unwrap_err();
+    assert!(
+        matches!(out_of_turn.error(), CacheError::OpReserved(op) if *op == b_back.op()),
+        "B before C: {out_of_turn:?}"
+    );
+    let c_back = out_of_turn.into_reserved();
+    assert!(ops_edited(&mut store).is_empty(), "nothing was edited");
+
+    let b_op = store.begin_reserved_op(b_back).unwrap();
+    assert_eq!(store.current_op(), Some(b_op), "B is current");
+    set(&mut store, 0.03).unwrap();
+    assert_eq!(
+        ops_edited(&mut store),
+        BTreeSet::from([b_op]),
+        "edits are B's"
+    );
+    store.end_op();
+    let c_op = store.begin_reserved_op(c_back).unwrap();
+    assert!(c_op > b_op);
+    set(&mut store, 0.04).unwrap();
+    assert_eq!(ops_edited(&mut store), BTreeSet::from([c_op]), "then C's");
+    store.end_op();
+    let next = store.begin_op().unwrap();
+    assert!(next > c_op, "a new op once none is reserved, after them");
+}
+
+/// A reserved op is refused by a store it wasn't reserved on, given back, and begins on its own.
+#[test]
+fn a_reserved_op_is_its_own_store_s_only() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    let mut other = new_store(&dir, "other.bcp", &mesh, roomy());
+    let b = store.reserve_op().unwrap();
+    let elsewhere = other.begin_reserved_op(b).unwrap_err();
+    assert!(
+        matches!(elsewhere.error(), CacheError::NotReserved(_)),
+        "{elsewhere:?}"
+    );
+    let read = other.read_pen_down_of(elsewhere.reserved());
+    assert!(matches!(read, Err(CacheError::NotReserved(_))), "{read:?}");
+    let b_back = elsewhere.into_reserved();
+    let b_op = store.begin_reserved_op(b_back).unwrap();
+    assert_eq!(store.current_op(), Some(b_op));
+}
+
+/// Dropping a reserved op drops every op reserved after it, whose futures read its dabs; the ops
+/// before it stay. Their ops are given back, and their tokens are no longer reserved.
+#[test]
+fn dropping_a_reserved_op_drops_the_ops_reserved_after_it() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    let a = store.begin_op().unwrap();
+    let b = store.reserve_op().unwrap();
+    let c = store.reserve_op().unwrap();
+    let d = store.reserve_op().unwrap();
+    let (c_op, d_op) = (c.op(), d.op());
+    assert_eq!(store.drop_reserved_op(c), vec![c_op, d_op], "C and D go");
+    assert!(
+        store.drop_reserved_op(d).is_empty(),
+        "D went with C: nothing more to drop"
+    );
+    store.end_op();
+    let b_op = store.begin_reserved_op(b).unwrap();
+    assert!(b_op > a, "B stayed, and begins");
+    store.end_op();
+    let next = store.begin_op().unwrap();
+    assert!(
+        next > d_op,
+        "nothing reserved is left; a new op is after them all"
+    );
+}
+
+/// Every op reserved goes at once on an error, a close or a takeover; their tokens are then
+/// given back to be let go.
+#[test]
+fn every_reserved_op_can_be_dropped_at_once() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    store.begin_op().unwrap();
+    let b = store.reserve_op().unwrap();
+    let c = store.reserve_op().unwrap();
+    assert_eq!(store.drop_every_reserved_op(), vec![b.op(), c.op()]);
+    assert!(store.drop_every_reserved_op().is_empty(), "none left");
+    let refused = store.begin_reserved_op(b).unwrap_err();
+    assert!(
+        matches!(refused.error(), CacheError::NotReserved(_)),
+        "{refused:?}"
+    );
+    let nothing: Vec<OpId> = Vec::new();
+    assert_eq!(store.drop_reserved_op(refused.into_reserved()), nothing);
+    assert_eq!(store.drop_reserved_op(c), nothing);
+    store.end_op();
+    store.begin_op().unwrap();
+}
+
+/// An op handed out since the store opened, begun and ended or reserved and dropped, refuses a
+/// resume though none is current: the resumed stroke's edits would come after newer ops'.
+#[test]
+fn no_op_resumes_once_one_was_handed_out() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut ended = new_store(&dir, "ended.bcp", &mesh, roomy());
+    let old = OpId::new(SITE, 0).unwrap();
+    let begun = ended.begin_op().unwrap();
+    ended.end_op();
+    let refused = ended.resume_op(old);
+    assert!(
+        matches!(refused, Err(CacheError::OpBegun(op)) if op == begun),
+        "{refused:?}"
+    );
+    let mut dropped = new_store(&dir, "dropped.bcp", &mesh, roomy());
+    let reserved = dropped.reserve_op().unwrap();
+    let op = reserved.op();
+    dropped.drop_reserved_op(reserved);
+    let behind = dropped.resume_op(old);
+    assert!(
+        matches!(behind, Err(CacheError::OpBegun(handed)) if handed == op),
+        "{behind:?}"
+    );
+}
+
+/// Ops a restore found resume in op order, one after another, the second once the first has
+/// landed: never one at or before an op resumed already, and none once a fresh op was handed out.
+#[test]
+fn ops_resume_one_after_another_in_op_order_until_a_fresh_one_is_handed_out() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "chain.bcp", &mesh, roomy());
+    let [a, b, c] = [3, 4, 6].map(|seq| OpId::new(SITE, seq).unwrap());
+    store.resume_op(a).unwrap();
+    assert_eq!(store.current_op(), Some(a), "the first");
+    store.resume_op(b).unwrap();
+    assert_eq!(store.current_op(), Some(b), "then the second, after it");
+    for again in [a, b] {
+        let refused = store.resume_op(again);
+        assert!(
+            matches!(refused, Err(CacheError::OpBegun(op)) if op == b),
+            "{again:?}, not past the last resumed: {refused:?}"
+        );
+    }
+    assert_eq!(store.current_op(), Some(b), "unchanged");
+    store.resume_op(c).unwrap();
+    let fresh = store.begin_op().unwrap();
+    assert!(fresh > c, "{fresh:?}: past every op resumed");
+    store.end_op();
+    let past = OpId::new(SITE, fresh.seq() + 5).unwrap();
+    let refused = store.resume_op(past);
+    assert!(
+        matches!(refused, Err(CacheError::OpBegun(op)) if op == fresh),
+        "a fresh op was handed out: {refused:?}"
+    );
+}
+
+/// A reserved op let go without being begun or dropped is a bug, which a debug build reports.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "an op reserved and let go")]
+fn a_reserved_op_let_go_is_reported() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+    drop(store.reserve_op().unwrap());
+}
+
+/// A token whose store is gone is given back on its own; one given to another store that lives
+/// is a bug, which a debug build reports.
+#[test]
+fn a_token_of_a_store_gone_is_abandoned_and_not_given_to_another() {
+    let dir = TestDir::new();
+    let mesh = mesh();
+    let mut gone = new_store(&dir, "gone.bcp", &mesh, roomy());
+    let orphan = gone.reserve_op().unwrap();
+    drop(gone);
+    orphan.abandon_with_store_gone();
+    if cfg!(debug_assertions) {
+        let mut store = new_store(&dir, "work.bcp", &mesh, roomy());
+        let mut other = new_store(&dir, "other.bcp", &mesh, roomy());
+        let elsewhere = store.reserve_op().unwrap();
+        let given = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            other.drop_reserved_op(elsewhere)
+        }));
+        assert!(given.is_err(), "another store's token is reported");
+    }
+}

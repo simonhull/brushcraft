@@ -590,6 +590,115 @@ impl TileEdit<'_> {
     }
 }
 
+/// An op reserved for a stroke begun while the one before it still lands
+/// ([`TileStore::reserve_op`]): ordered after it, but not current, so no edit is made as it.
+///
+/// It is the only way to name a reserved op to the store, and it can't be copied: it is given
+/// back to begin the op ([`TileStore::begin_reserved_op`]) or let it go
+/// ([`TileStore::drop_reserved_op`]), so an op is begun at most once, and an op begun is never
+/// read or given shapes as a reserved one. Edits never take an op, reserved or not: they are made
+/// as the current op (see [`TileStore::begin_op`]).
+///
+/// One dropped otherwise would stay reserved and hold every later op back, so a debug build
+/// panics as it is dropped (but while a panic unwinds). One whose op went otherwise (with an op
+/// before it, or with every reserved op, [`TileStore::drop_every_reserved_op`]) is given back
+/// all the same, and lets nothing more go; one whose store is gone (a close, a takeover) is
+/// abandoned ([`ReservedOp::abandon_with_store_gone`]).
+#[derive(Debug)]
+#[must_use = "an op reserved and let go stays reserved, and holds every later op back"]
+pub struct ReservedOp {
+    /// The op.
+    op: OpId,
+    /// The store it was reserved on.
+    store: super::StoreId,
+    /// Whether it was given back to the store, which a debug build checks as it is dropped.
+    given_back: bool,
+}
+
+impl ReservedOp {
+    /// The op reserved: the one the stroke's edits, journal and record carry.
+    #[must_use]
+    pub const fn op(&self) -> OpId {
+        self.op
+    }
+
+    /// The store it was reserved on.
+    pub(super) const fn store(&self) -> super::StoreId {
+        self.store
+    }
+
+    /// Lets the op go with its store, which is gone (closed, or taken over): nothing is left to
+    /// give it back to, and nothing more is reserved. For a store still open, drop it there
+    /// instead ([`TileStore::drop_reserved_op`]), or it stays reserved.
+    pub fn abandon_with_store_gone(self) {
+        self.give_back();
+    }
+
+    /// Gives the op back to the store: it has begun or gone.
+    fn give_back(mut self) {
+        self.given_back = true;
+    }
+}
+
+/// Reports, in a debug build, a reserved op dropped without being given back to the store.
+impl Drop for ReservedOp {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.given_back || std::thread::panicking(),
+            "an op reserved and let go stays reserved, and holds every later op back: {:?}",
+            self.op
+        );
+    }
+}
+
+/// A reserved op that couldn't begin ([`TileStore::begin_reserved_op`]): the op, given back, and
+/// why.
+///
+/// It holds the op's token, so it is no [`std::error::Error`]: an error passed up with `?` would
+/// take the token with it and drop it far from here, the op reserved for good. It is to be taken
+/// apart ([`NotBegun::into_parts`], [`NotBegun::into_reserved`]), and the op begun later or
+/// dropped. So `?` doesn't compile:
+///
+/// ```compile_fail
+/// # fn begin(store: &mut store::TileStore) -> Result<(), Box<dyn std::error::Error>> {
+/// let reserved = store.reserve_op()?;
+/// store.begin_reserved_op(reserved)?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+#[must_use = "it holds the reserved op, which is to be begun later or dropped"]
+pub struct NotBegun {
+    /// The op, still reserved (or never this store's).
+    reserved: ReservedOp,
+    /// Why it couldn't begin.
+    error: CacheError,
+}
+
+impl NotBegun {
+    /// Why the op couldn't begin.
+    #[must_use]
+    pub const fn error(&self) -> &CacheError {
+        &self.error
+    }
+
+    /// The op, still reserved.
+    #[must_use]
+    pub const fn reserved(&self) -> &ReservedOp {
+        &self.reserved
+    }
+
+    /// The op back, to begin later or drop.
+    pub fn into_reserved(self) -> ReservedOp {
+        self.reserved
+    }
+
+    /// The op back, and why it couldn't begin.
+    pub fn into_parts(self) -> (ReservedOp, CacheError) {
+        (self.reserved, self.error)
+    }
+}
+
 impl TileStore {
     /// Starts a new op, the site's next sequence number, and returns it: every edit from now
     /// on, [`TileStore::set_correction`] and [`TileStore::edit_tile`] alike, is part of it,
@@ -610,43 +719,262 @@ impl TileStore {
     ///
     /// # Errors
     ///
-    /// [`CacheError::OpsExhausted`] past the site's last sequence number; the current op is
-    /// kept then.
+    /// [`CacheError::OpsExhausted`] past the site's last sequence number;
+    /// [`CacheError::OpReserved`] while an op is reserved ([`TileStore::reserve_op`]), which begins
+    /// next ([`TileStore::begin_reserved_op`]); [`CacheError::Internal`] with
+    /// [`Invariant::ReadingReserved`] while a reserved op's pen-down shapes are read
+    /// ([`TileStore::read_pen_down_of`]). The current op is kept then.
     pub fn begin_op(&mut self) -> Result<OpId, CacheError> {
+        self.refuse_while_reading()?;
+        if let Some(reserved) = self.reserved.oldest() {
+            return Err(CacheError::OpReserved(reserved));
+        }
         let op = self.start_op()?;
         self.release_pen_down();
         Ok(op)
     }
 
-    /// Makes `op`, a stroke's op the working file holds edits of, the op edits are made as again,
-    /// as [`TileStore::begin_op`] would have left it: the edits that land the rest of a stroke
-    /// restored after a crash are its own (see [`crate::Project::resume_stroke`]). The op
-    /// generator is moved past `op` if it isn't already, so no op is handed out twice: it starts
-    /// past every op of the files ([`ProjectFile::last_op`](crate::file::ProjectFile::last_op)),
-    /// a stroke that landed nothing included, and this keeps it so whatever `op` the caller
-    /// gives. The pen-down shapes stay: the stroke's own, installed first
-    /// ([`TileStore::install_pen_down`]).
+    /// Reserves the site's next op for a stroke begun while the current op's still lands, and
+    /// returns it: ordered after the current op and every op reserved before it, but not current.
+    /// No edit is made as it until it begins ([`TileStore::begin_reserved_op`]), once the ops
+    /// before it have ended; meanwhile it may be given pen-down shapes of its own, the futures of
+    /// the tiles the strokes before it still change ([`TileStore::install_pen_down_of`]), and its
+    /// reads go to them ([`TileStore::read_pen_down_of`]).
     ///
-    /// Only on a store no op has begun on since it opened, no edit made on: the stroke's edits
-    /// must be the last before its own.
+    /// While an op is reserved, no other op may begin before it: a new one
+    /// ([`TileStore::begin_op`]), a resumed one, or a reserved one after it; and once the current
+    /// op has ended no edit may be made, which would begin one. So edits keep to op order, one op
+    /// at a time.
+    ///
+    /// Give the op back to the store: begin it, or drop it ([`TileStore::drop_reserved_op`]). One
+    /// let go otherwise stays reserved, and holds every later op back (a debug build panics).
     ///
     /// # Errors
     ///
-    /// [`CacheError::OpBegun`] if an op is current, the one begun or edited as since the store
-    /// opened; [`CacheError::OpsExhausted`] if `op` is its site's last. The store is unchanged
-    /// then.
-    pub(crate) fn resume_op(&mut self, op: OpId) -> Result<(), CacheError> {
-        if let Some(current) = self.op {
-            return Err(CacheError::OpBegun(current));
+    /// [`CacheError::OpenStrokesFull`] if the open strokes' pen-down data holds its share of the
+    /// budget already ([`TileStore::open_strokes_share`]): the stroke waits for those before to
+    /// land, and begins its op then ([`TileStore::begin_op`]). [`CacheError::OpsExhausted`] past
+    /// the site's last sequence number. Nothing is reserved then.
+    pub fn reserve_op(&mut self) -> Result<ReservedOp, CacheError> {
+        let (held, share) = (self.pen_down_bytes(), self.open_strokes_share());
+        if held >= share {
+            return Err(CacheError::OpenStrokesFull { held, share });
         }
+        let op = self.next_op.ok_or(CacheError::OpsExhausted)?;
+        self.next_op = op.next();
+        self.handed_out = Some(op);
+        self.reserved.insert(op);
+        Ok(ReservedOp {
+            op,
+            store: self.id(),
+            given_back: false,
+        })
+    }
+
+    /// Makes `reserved`, the oldest op reserved, the current op: every edit from now on is made
+    /// as it, as after [`TileStore::begin_op`]. Its pen-down shapes, the futures installed for it,
+    /// become the current stroke's (any left of the op before are let go), and its stroke keeps
+    /// them as any stroke does from now on.
+    ///
+    /// Only once the op before has ended, or with no op current, and the stroke before's journal
+    /// has closed: so ops edit one at a time, in order, and one stroke at a time writes (see
+    /// `crate::tiles::journal`). A stroke whose op a save moved off ([`TileStore::current_op`]
+    /// then `None`) still holds the journal open until it ends.
+    ///
+    /// # Errors
+    ///
+    /// [`NotBegun`], with `reserved` given back and the store unchanged, for
+    /// [`CacheError::NotReserved`] if it isn't reserved on this store,
+    /// [`CacheError::OpReserved`] if an older op is reserved (it begins first),
+    /// [`CacheError::OpBegun`] if an op is current, or a stroke's journal whose op has begun is
+    /// still open (the op named is that stroke's), or [`CacheError::Internal`] with
+    /// [`Invariant::ReadingReserved`] while a reserved op's pen-down shapes are read
+    /// ([`TileStore::read_pen_down_of`]).
+    pub fn begin_reserved_op(&mut self, reserved: ReservedOp) -> Result<OpId, NotBegun> {
+        let op = reserved.op;
+        let refused = if let Err(error) = self.refuse_while_reading() {
+            Some(error)
+        } else if reserved.store != self.id() || !self.reserved.holds(op) {
+            Some(CacheError::NotReserved(op))
+        } else if let Some(oldest) = self.reserved.oldest().filter(|&oldest| oldest != op) {
+            Some(CacheError::OpReserved(oldest))
+        } else {
+            self.op
+                .or_else(|| self.begun_stroke())
+                .map(CacheError::OpBegun)
+        };
+        if let Some(error) = refused {
+            return Err(NotBegun { reserved, error });
+        }
+        let Some(shapes) = self.reserved.take(op) else {
+            let error = CacheError::NotReserved(op);
+            return Err(NotBegun { reserved, error });
+        };
+        reserved.give_back();
+        self.pen_down = shapes;
+        self.withhold_pen_down(0);
+        self.op = Some(op);
+        Ok(op)
+    }
+
+    /// Lets reserved op `reserved` go, and with it every op reserved after it, whose futures read
+    /// its dabs (see [`TileStore::drop_reserved_ops_from`]); returns the ops let go, in op order.
+    /// For a stroke that ends before its op begins, as when a stroke before it fails to land its
+    /// dabs. Nothing for an op no longer reserved (let go already, with an op before it): the
+    /// token is given back all the same. A token of another store is a bug (a debug assertion
+    /// says so), as that store's op would stay reserved; one whose store is gone is abandoned
+    /// instead ([`ReservedOp::abandon_with_store_gone`]).
+    ///
+    /// # Panics
+    ///
+    /// While a reserved op's pen-down shapes are read ([`TileStore::read_pen_down_of`]).
+    pub fn drop_reserved_op(&mut self, reserved: ReservedOp) -> Vec<OpId> {
+        self.assert_not_reading();
+        let (op, store) = (reserved.op, reserved.store);
+        reserved.give_back();
+        debug_assert!(
+            store == self.id(),
+            "a reserved op is dropped on the store it was reserved on: {op:?}"
+        );
+        if store != self.id() {
+            return Vec::new();
+        }
+        self.drop_reserved_ops_from(op)
+    }
+
+    /// Lets reserved op `op` go, if it is reserved, and every op reserved after it: their pen-down
+    /// shapes go, their bytes given back to the pools, and none of them begins (their ids aren't
+    /// handed out again: ops only grow). A later op's futures are the earlier strokes' dabs
+    /// applied, `op`'s among them, so they can't stand without it. Their strokes' journals, if
+    /// open, close as an ended stroke's do, every dab counted landed: none of them ever lands, and
+    /// their last batches say so (see `crate::tiles::journal`). Returns the ops let go, in op
+    /// order; their tokens are no longer reserved ([`CacheError::NotReserved`]), and are to be
+    /// given back with [`TileStore::drop_reserved_op`], which then lets nothing more go.
+    ///
+    /// # Panics
+    ///
+    /// While a reserved op's pen-down shapes are read ([`TileStore::read_pen_down_of`]).
+    pub fn drop_reserved_ops_from(&mut self, op: OpId) -> Vec<OpId> {
+        self.assert_not_reading();
+        if !self.reserved.holds(op) {
+            return Vec::new();
+        }
+        let dropped = self.reserved.drop_from(op);
+        self.end_dropped_journals(&dropped);
+        self.withhold_pen_down(0);
+        dropped
+    }
+
+    /// The oldest op reserved ([`TileStore::reserve_op`]), which begins next; `None` with none
+    /// reserved.
+    pub(crate) fn oldest_reserved_op(&self) -> Option<OpId> {
+        self.reserved.oldest()
+    }
+
+    /// Whether `reserved` is an op reserved on this store, not yet begun or let go.
+    pub(crate) fn holds_reserved(&self, reserved: &ReservedOp) -> bool {
+        reserved.store == self.id() && self.reserved.holds(reserved.op)
+    }
+
+    /// Lets every reserved op go, as [`TileStore::drop_reserved_ops_from`] the oldest: for an
+    /// error that ends the strokes landing, a close or a takeover. Returns the ops let go, in op
+    /// order.
+    ///
+    /// # Panics
+    ///
+    /// While a reserved op's pen-down shapes are read ([`TileStore::read_pen_down_of`]).
+    pub fn drop_every_reserved_op(&mut self) -> Vec<OpId> {
+        match self.reserved.oldest() {
+            Some(oldest) => self.drop_reserved_ops_from(oldest),
+            None => Vec::new(),
+        }
+    }
+
+    /// Ends the current op: its stroke has ended, its pen-down shapes go
+    /// ([`TileStore::release_pen_down`]), and no edit is made as it again. The next edit begins a
+    /// new op as after a rebase, unless an op is reserved: then that op begins next
+    /// ([`TileStore::begin_reserved_op`]), and edits wait for it. Nothing more with no op
+    /// current.
+    ///
+    /// For the [`crate::Project`] call that ends a stroke, once the stroke's journal is closed: a
+    /// journal still open for the op would no longer be carried by a roll-over, which carries the
+    /// current op's only (a debug assertion says so).
+    ///
+    /// # Panics
+    ///
+    /// While a reserved op's pen-down shapes are read ([`TileStore::read_pen_down_of`]).
+    pub(crate) fn end_op(&mut self) {
+        self.assert_not_reading();
+        debug_assert!(
+            self.op.is_none_or(|op| !self.journal_open_for(op)),
+            "a stroke's op ends once its journal is closed"
+        );
+        self.op = None;
+        self.release_pen_down();
+    }
+
+    /// Makes `op`, a stroke's op the working file holds edits or batches of, the op edits are made
+    /// as again, as [`TileStore::begin_op`] would have left it: the edits that land the rest of a
+    /// stroke restored after a crash are its own (see [`crate::Project::resume_stroke`]). The op
+    /// generator is moved past `op` if it isn't already, so no op is handed out twice: it starts
+    /// past every op of the files ([`ProjectFile::last_op`](crate::file::ProjectFile::last_op),
+    /// and every op a restore finds in the journal), a stroke that landed nothing included, and
+    /// this keeps it so whatever `op` the caller gives. The pen-down shapes stay: the stroke's
+    /// own, installed first ([`TileStore::install_pen_down`]).
+    ///
+    /// Only as [`TileStore::may_resume`] says: so the strokes a restore found resume in op order,
+    /// one after another (the last one's op ends as this one's begins), and none after a fresh
+    /// op. The stroke's edits must be the last before its own. The stroke resumed before it must
+    /// have ended first, its journal closed and its landing done: the caller checks that
+    /// ([`crate::Project::resume_stroke`]), this doesn't, and takes the op over whatever is
+    /// current.
+    ///
+    /// # Errors
+    ///
+    /// As [`TileStore::may_resume`]; [`CacheError::OpsExhausted`] if `op` is its site's last. The
+    /// store is unchanged then.
+    pub(crate) fn resume_op(&mut self, op: OpId) -> Result<(), CacheError> {
+        self.may_resume(op)?;
         self.skip_ops_past([Some(op)])?;
         self.op = Some(op);
+        self.resumed = Some(op);
         Ok(())
+    }
+
+    /// Whether `op`, a stroke's op a restore found, may resume ([`TileStore::resume_op`]): no
+    /// op is reserved, no fresh op has been handed out since the store opened (begun, edited as
+    /// or reserved, whether it ended or was let go since), and `op` is past every op resumed so
+    /// far. A resumed stroke's edits come before every fresh op's, and after every earlier
+    /// stroke's.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::OpReserved`] while an op is reserved ([`TileStore::reserve_op`]);
+    /// [`CacheError::OpBegun`] with the fresh op handed out since the store opened, or with the
+    /// last op resumed if `op` isn't past it.
+    pub(crate) fn may_resume(&self, op: OpId) -> Result<(), CacheError> {
+        if let Some(reserved) = self.reserved.oldest() {
+            return Err(CacheError::OpReserved(reserved));
+        }
+        if let Some(handed) = self.handed_out {
+            return Err(CacheError::OpBegun(handed));
+        }
+        match self.resumed {
+            Some(resumed) if op <= resumed => Err(CacheError::OpBegun(resumed)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last op resumed since the store opened ([`TileStore::resume_op`]), whether its stroke
+    /// has ended since or not; `None` while none has been.
+    pub(crate) const fn last_resumed_op(&self) -> Option<OpId> {
+        self.resumed
     }
 
     /// Starts the site's next op, as [`TileStore::begin_op`] does, the pen-down shapes kept: for
     /// an edit that finds no op (after a rebase moved the store's later edits to a new op, in
-    /// the middle of a stroke).
+    /// the middle of a stroke, or after the last op ended). While an op is reserved, such an edit
+    /// is refused instead ([`TileStore::edit_op`]): the reserved op's edits come first.
     ///
     /// # Errors
     ///
@@ -655,6 +983,7 @@ impl TileStore {
         let op = self.next_op.ok_or(CacheError::OpsExhausted)?;
         self.next_op = op.next();
         self.op = Some(op);
+        self.handed_out = Some(op);
         Ok(op)
     }
 
@@ -721,11 +1050,17 @@ impl TileStore {
     ///
     /// # Errors
     ///
-    /// As [`TileStore::begin_op`].
+    /// As [`TileStore::begin_op`]: [`CacheError::Internal`] with [`Invariant::ReadingReserved`]
+    /// while a reserved op's pen-down shapes are read; with no op current,
+    /// [`CacheError::OpReserved`] while an op is reserved, whose edits come first.
     pub(super) fn edit_op(&mut self) -> Result<OpId, CacheError> {
+        self.refuse_while_reading()?;
         match self.op {
             Some(op) => Ok(op),
-            None => self.start_op(),
+            None => match self.reserved.oldest() {
+                Some(reserved) => Err(CacheError::OpReserved(reserved)),
+                None => self.start_op(),
+            },
         }
     }
 

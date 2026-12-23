@@ -21,7 +21,7 @@
 //! # Moves
 //!
 //! A dab moves `v` by the draw action's own move ([`brush::draw_imprint_vertex`],
-//! [`brush::draw_move`]) weighed at `P0(v)`, as the finest work weighs `u` at its pen-down
+//! [`Draw::moved`]) weighed at `P0(v)`, as the finest work weighs `u` at its pen-down
 //! position. What is drawn is `D(v) = base(v) + Σ m_d(P0(v))` over the dabs not yet in the base,
 //! in order: a vertex the store has moved since (inside a finest tile a landed dab changed) is
 //! **rebased** on the store's bits and takes the dabs still to land; any other takes every dab
@@ -30,6 +30,28 @@
 //! function of the same bits in every tile holding it: previews meet at their seams bit for bit,
 //! with each other, with the finest previews (which move the same bits by the same dabs) and with
 //! a renderer's stand-ins where nothing still to land moves them.
+//!
+//! # A later stroke's
+//!
+//! A display preview is one stroke's (the parent module's "Display tiles"), made over that
+//! stroke's pen-down surface. For a stroke whose op is reserved behind strokes still landing, its
+//! pen-down blocks are the futures of the tiles they change, each the tile as they will leave it,
+//! bit for bit, every one under the display tile and around those installed before it is made;
+//! the vertices replaced are those inside a finest tile changed since the record or reading one it
+//! has the future of. Nothing of the stroke has landed, so its base is its pen-down tile itself
+//! ([`Base::PenDown`]), and every dab of it is still to land. The rest holds as for a stroke alone,
+//! with `F₀` the surface the strokes before it leave: that is the surface its finest work moves.
+//! The strengths `ε` is bounded by, and the overlaps that cap the moves' part, are summed over the
+//! dabs of every stroke shown, larger than its own: each plane's final step is then bounded from
+//! its scale before any of them lands, every stroke's dabs over it growing it.
+//!
+//! A display preview that stays an earlier stroke's while a later stroke's dabs reach a finest tile
+//! under it (the later one's futures not in yet) doesn't draw them: they are **pending**
+//! ([`DisplayState::pend`]). The finest result is then the earlier strokes' result `F''`, which the
+//! bound above takes, moved by the later dabs: each moves a place at most its strength, and the
+//! dabs over any one place at most the largest overlap of the strokes' dabs. So the bound adds
+//! their strengths summed, capped by that overlap: `|F'(u) − Σλ D(v)| ≤ |F''(u) − Σλ D(v)| +
+//! min(Σ s, max overlap)`.
 //!
 //! # Normals
 //!
@@ -73,8 +95,10 @@
 //!   `|M(F₀(u)) − Σλ M(P0(v))| ≤ |M(F₀(u))| + max |M(P0(v))| ≤ 2 max_p |M(p)|`, and `|M(p)|` is at
 //!   most the strengths of the dabs overlapping any one dab (every dab holding `p` overlaps the one
 //!   nearest it): local to the stroke, not its length.
-//! - `max |D(v) − G(v)|` is measured, in `f64`, over every vertex: the rebased vertices' store bits
-//!   against the sum, and every vertex's rounding.
+//! - `max |D(v) − G(v)|` is measured, in `f64`, over every vertex as drawn: the rebased vertices'
+//!   store bits against the sum, every vertex's rounding, and a vertex drawn as a later stroke's
+//!   display preview draws it where the two meet (the parent module's "Seams"): `D` is whatever is
+//!   drawn, the derivation holding for any.
 //! - `ε`, the finest work's rounding into its stored corrections, lands on every vertex of a finest
 //!   tile the stroke writes (a plane's scale that grows re-rounds every interior value), quads no
 //!   dab touches included: it is bounded per finest tile the stroke's dabs reach by its planes'
@@ -88,14 +112,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use brush::{
-    Falloff, Hardened, Imprint, Smoothstep, draw_imprint_gradient, draw_imprint_vertex, draw_move,
-};
+use brush::{Falloff, Hardened, Imprint, Smoothstep, draw_imprint_gradient, draw_imprint_vertex};
 use geom::{DisplayTile, GatheredBlock, Level, TileKey, Vec3};
 use store::{Aabb, CacheError, DisplayPreview, Evaluation, TileStore};
 
 use super::dabs::DabIndex;
-use super::{bounds_of_points, touches};
+use super::{Tag, bounds_of_points, touches};
+use crate::action::{Action, Draw};
 
 #[cfg(test)]
 #[expect(clippy::missing_panics_doc, reason = "tests panic to fail")]
@@ -129,26 +152,56 @@ struct Quad {
     terms: Vec<f64>,
 }
 
-/// A stroke's dabs as a display preview takes them.
+/// A stroke's dabs as a display preview takes them: those of `stroke` numbered from `first` up to
+/// `end`, one open stroke's among the dabs of every stroke the previews hold.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StrokeDabs<'a> {
-    /// Every dab of the stroke, in order.
+    /// Every dab the previews hold, of every stroke, in order.
     stroke: &'a [Imprint],
     /// Which of them can reach a place.
     index: &'a DabIndex,
-    /// The number of the first still to land.
+    /// The number of the first still to land, of any stroke.
     first_pending: usize,
+    /// The number of the stroke's first dab.
+    first: usize,
+    /// The number after the stroke's last dab.
+    end: usize,
 }
 
 impl<'a> StrokeDabs<'a> {
-    /// The dabs of `stroke`, its last `pending` still to land.
-    pub(super) const fn of(stroke: &'a [Imprint], index: &'a DabIndex, pending: usize) -> Self {
+    /// The dabs of `stroke` numbered in `range`, the last `pending` of `stroke` still to land.
+    pub(super) const fn of(
+        stroke: &'a [Imprint],
+        index: &'a DabIndex,
+        pending: usize,
+        range: Range<usize>,
+    ) -> Self {
         Self {
             stroke,
             index,
             first_pending: stroke.len().saturating_sub(pending),
+            first: range.start,
+            end: range.end,
         }
     }
+
+    /// The numbers of the stroke's dabs from `from` on that can reach `bounds`, ascending.
+    fn near(&self, bounds: &Aabb, from: usize) -> Vec<usize> {
+        let mut near = self.index.near(bounds, from.max(self.first));
+        near.retain(|&n| n < self.end);
+        near
+    }
+}
+
+/// What a display preview's vertices are drawn from before the dabs still to land move them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Base {
+    /// The store's tiles as they are now: the stroke's op is begun, and the dabs it has landed are
+    /// there.
+    Store,
+    /// The pen-down tile: the stroke's op is reserved behind strokes still landing, nothing of it
+    /// has landed, and its pen-down shapes are those strokes' futures.
+    PenDown,
 }
 
 /// One display tile's preview as the brush keeps it while its stroke lasts (see the module
@@ -195,6 +248,12 @@ pub(super) struct DisplayState {
     replayed: usize,
     /// Whether it was last handed to the store held.
     pub(super) published_held: Option<bool>,
+    /// The open stroke whose dabs it shows, made over that stroke's pen-down surface: the newest
+    /// whose dabs reach it (the parent module's "Strokes over strokes still landing").
+    pub(super) op: Tag,
+    /// The newest later stroke whose dabs reach a finest tile under it while it stays `op`'s,
+    /// and those dabs' strengths summed: what its bound takes for them ([`DisplayState::pend`]).
+    pub(super) later: Option<(Tag, f64)>,
 }
 
 /// Where display vertex `(i, j)` of `key` lies on the finest level `finest`: the finest tile
@@ -259,6 +318,23 @@ fn vertices_in(key: &TileKey, finest: Level, tile: &TileKey) -> Vec<(usize, u32,
         }
     }
     out
+}
+
+/// The finest tiles under display tile `key`, at `finest`, along its border: those holding its
+/// border vertices.
+pub(super) fn finest_on_border(key: &TileKey, finest: Level) -> Vec<TileKey> {
+    let quads = key.side() - 1;
+    let step = 1_u32 << (finest.get() - key.level().get());
+    let span = (quads * step / finest.tile_quads().max(1)).max(1);
+    let (x0, y0) = (u32::from(key.tx()) * span, u32::from(key.ty()) * span);
+    let (x1, y1) = (x0 + span - 1, y0 + span - 1);
+    let grid = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y)));
+    let border = grid.filter(|&(x, y)| x == x0 || x == x1 || y == y0 || y == y1);
+    let tiles = border.filter_map(|(x, y)| {
+        let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
+        TileKey::displacement(key.face(), finest, x, y).ok()
+    });
+    tiles.collect()
 }
 
 /// The finest tiles under display tile `key`, at `finest`.
@@ -328,7 +404,8 @@ impl Term {
 /// strength) / 32767` (grown by doubling to hold its largest value), the tangential planes,
 /// at least 8 times the normal one's and doubled up to it, less than 16 times; a vertex is within
 /// the three final steps' length.
-pub(super) fn rounding_bound(scales: [f32; 3], strength: f64) -> f64 {
+#[must_use]
+pub fn rounding_bound(scales: [f32; 3], strength: f64) -> f64 {
     const STEPS: f64 = 32_767.0;
     let grown = |scale: f32| {
         let scale = f64::from(scale);
@@ -471,10 +548,11 @@ impl Blocks {
 }
 
 impl DisplayState {
-    /// Makes the previews of display tiles `keys` over the store as it holds it now: each its
-    /// pen-down tile and base (module notes), moved by those of `dabs` still to land, its normals
-    /// and bound over every dab of the stroke that can reach it. A tile the store has no record
-    /// of to draw (nor does a renderer) is left out.
+    /// Makes the previews of display tiles `keys` over the store as it holds it now, its pen-down
+    /// reads at the stroke's shapes: each its pen-down tile and base (module notes; the pen-down
+    /// tile itself for [`Base::PenDown`]), moved by those of `dabs` still to land, its normals and
+    /// bound over every dab of the stroke that can reach it. A tile the store has no record of to
+    /// draw (nor does a renderer) is left out.
     ///
     /// The records are decoded together and the finest blocks gathered once for all of them;
     /// the previews are made on the store's workers.
@@ -487,6 +565,7 @@ impl DisplayState {
         keys: &[TileKey],
         dabs: StrokeDabs<'_>,
         readers: &BTreeMap<TileKey, BTreeSet<TileKey>>,
+        base: Base,
     ) -> Result<Vec<Self>, CacheError> {
         let Some(finest_level) = store.display_finest() else {
             return Ok(Vec::new());
@@ -530,13 +609,15 @@ impl DisplayState {
                     finest_level,
                     blocks,
                     dabs,
+                    base,
                 )
             }),
         )
     }
 
     /// Display tile `tile`'s preview (see [`DisplayState::make_many`]), its record's own bound
-    /// `recorded_bound`, the steps since moving a finest vertex under it `displacement` at most.
+    /// `recorded_bound`, the steps since moving a finest vertex under it `displacement` at most,
+    /// drawn from `base`.
     fn build(
         tile: &DisplayTile,
         recorded_bound: f32,
@@ -544,6 +625,7 @@ impl DisplayState {
         finest_level: Level,
         blocks: &Blocks,
         dabs: StrokeDabs<'_>,
+        base: Base,
     ) -> Self {
         let key = *tile.key();
         let side = usize::try_from(key.side()).unwrap_or(0);
@@ -571,7 +653,12 @@ impl DisplayState {
         } else {
             f64::from(tile.error())
         };
-        let Replaced { base, p0, .. } = made;
+        let Replaced { base: now, p0, .. } = made;
+        // A reserved stroke's base is its pen-down tile: the strokes before it, as they will land.
+        let drawn = match base {
+            Base::Store => now,
+            Base::PenDown => p0.clone(),
+        };
         let frames: Vec<[Vec3; 2]> = n0.iter().copied().map(frame_of).collect();
         let cell_growth = growth_of(pen_down_bound);
         let quads = quads_of(&p0, side, cell_growth);
@@ -597,7 +684,7 @@ impl DisplayState {
             turn: vec![[Vec3::ZERO; 2]; p0.len()],
             normals: n0.clone(),
             turned: vec![false; p0.len()],
-            drawn: base,
+            drawn,
             p0,
             n0,
             frames,
@@ -612,10 +699,12 @@ impl DisplayState {
             cells_held: 0,
             replayed: 0,
             published_held: None,
+            op: None,
+            later: None,
         };
         // A dab that misses the tile's box takes nothing: only those near it are walked.
         if let Some(whole) = state.bounds {
-            let near = dabs.index.near(&whole, 0);
+            let near = dabs.near(&whole, 0);
             state.replayed = near.len();
             for n in near {
                 if let Some(dab) = dabs.stroke.get(n) {
@@ -746,7 +835,7 @@ impl DisplayState {
             match draw_imprint_vertex(&Smoothstep, dab, at) {
                 Some(w) if w != 0.0 => {
                     moved = true;
-                    let [x, y, z] = draw_move(dab, w);
+                    let [x, y, z] = Draw::moved(dab, w);
                     if drawn {
                         *out = *out + Vec3::new(x, y, z);
                     }
@@ -794,9 +883,8 @@ impl DisplayState {
                 .iter()
                 .filter_map(|&(v, ..)| self.p0.get(v).copied());
             let starts: Vec<Vec3> = starts.collect();
-            let near = bounds_of_points(&starts).map_or_else(Vec::new, |bounds| {
-                dabs.index.near(&bounds, dabs.first_pending)
-            });
+            let near = bounds_of_points(&starts)
+                .map_or_else(Vec::new, |bounds| dabs.near(&bounds, dabs.first_pending));
             let near = near.iter().filter_map(|&n| dabs.stroke.get(n));
             let pending: Vec<&Imprint> = near.collect();
             for (v, col, row) in vertices {
@@ -809,7 +897,7 @@ impl DisplayState {
                         draw_imprint_vertex(&Smoothstep, dab, [start.x, start.y, start.z])
                         && w != 0.0
                     {
-                        let [x, y, z] = draw_move(dab, w);
+                        let [x, y, z] = Draw::moved(dab, w);
                         at = at + Vec3::new(x, y, z);
                     }
                 }
@@ -822,10 +910,8 @@ impl DisplayState {
         any
     }
 
-    /// The preview to hand the store: what is drawn, its normals and bound (module notes),
-    /// `held` as given.
-    pub(super) fn publish(&mut self, held: bool, rounding: f64, moves_cap: f64) -> DisplayPreview {
-        // The normals of the vertices a dab turned since the last, made again.
+    /// Makes the normals of the vertices a dab turned since they were last made again.
+    pub(super) fn refresh_normals(&mut self) {
         let vertices = self
             .normals
             .iter_mut()
@@ -836,9 +922,48 @@ impl DisplayState {
                 *normal = (*t1 + *a1).cross(*t2 + *a2).normalized().unwrap_or(n0);
             }
         }
+    }
+
+    /// Vertex `v`'s position as drawn and its normal as last made; `None` past the tile.
+    pub(super) fn vertex(&self, v: usize) -> Option<(Vec3, Vec3)> {
+        Some((*self.drawn.get(v)?, *self.normals.get(v)?))
+    }
+
+    /// Notes a dab of a later stroke, of strength `strength`, reaching a finest tile under it while
+    /// it stays this stroke's (the later stroke's pen-down tile isn't at hand yet): it isn't
+    /// drawn, and the bound takes its whole move (module notes, "A later stroke's").
+    pub(super) fn pend(&mut self, op: Tag, strength: f64) {
+        self.later = Some(match self.later {
+            Some((newest, sum)) => (newest.max(op), sum + strength),
+            None => (op, strength),
+        });
+    }
+
+    /// The preview to hand the store: what is drawn, its normals and bound (module notes),
+    /// `held` as given, with `seams` in place of its own vertices there: each a vertex's index,
+    /// and the position and the normal another preview holding it draws, where it draws those
+    /// rather than its own (the parent module's "Seams"). Its normals are made again first.
+    pub(super) fn publish(
+        &mut self,
+        held: bool,
+        rounding: f64,
+        moves_cap: f64,
+        seams: &[(usize, Option<Vec3>, Option<Vec3>)],
+    ) -> DisplayPreview {
+        self.refresh_normals();
+        let mut positions = self.drawn.clone();
+        let mut normals = self.normals.clone();
+        for &(v, position, normal) in seams {
+            if let (Some(p), Some(position)) = (positions.get_mut(v), position) {
+                *p = position;
+            }
+            if let (Some(n), Some(normal)) = (normals.get_mut(v), normal) {
+                *n = normal;
+            }
+        }
         let mut deviation_squared = 0.0_f64;
         let mut largest = 0.0_f64;
-        for (drawn, ideal) in self.drawn.iter().zip(&self.ideal) {
+        for (drawn, ideal) in positions.iter().zip(&self.ideal) {
             let d = wide(*drawn);
             let (dx, dy, dz) = (d[0] - ideal[0], d[1] - ideal[1], d[2] - ideal[2]);
             deviation_squared = deviation_squared.max(dz.mul_add(dz, dx.mul_add(dx, dy * dy)));
@@ -847,7 +972,9 @@ impl DisplayState {
         let deviation = deviation_squared.sqrt();
         // The moves' part: the per-cell sums, or twice the most any place moves, the smaller.
         let terms = self.deepest.min(moves_cap);
-        let sum = (self.pen_down_bound + terms + rounding + deviation) * SLACK
+        // A later stroke's dabs not drawn: the most they move a place, as its whole moves.
+        let later = self.later.map_or(0.0, |(_, sum)| sum.min(moves_cap / 2.0));
+        let sum = (self.pen_down_bound + terms + later + rounding + deviation) * SLACK
             + largest * MAGNITUDE_SLACK;
         #[expect(
             clippy::cast_possible_truncation,
@@ -865,8 +992,8 @@ impl DisplayState {
             f32::MAX
         };
         DisplayPreview {
-            positions: self.drawn.clone(),
-            normals: self.normals.clone(),
+            positions,
+            normals,
             roughness: self.roughness.clone(),
             bound,
             held,

@@ -132,10 +132,36 @@ pub enum CacheError {
     #[error("the op ids of this site are used up")]
     OpsExhausted,
     /// A restored stroke's op can't be made current again
-    /// ([`Project::resume_stroke`](crate::Project::resume_stroke)): this one is, begun or edited as
-    /// since the store opened.
-    #[error("op {0:?} is current: no op can be resumed")]
+    /// ([`Project::resume_stroke`](crate::Project::resume_stroke)): this one was handed out since
+    /// the store opened, begun, edited as or reserved, whether or not it has ended since. Or a
+    /// reserved op can't begin
+    /// ([`TileStore::begin_reserved_op`](super::TileStore::begin_reserved_op)): this one is
+    /// current, not ended.
+    #[error("op {0:?} was handed out: no other op can be made current")]
     OpBegun(crate::OpId),
+    /// An op is reserved and not yet begun
+    /// ([`TileStore::reserve_op`](super::TileStore::reserve_op)): this one, the oldest. No op may
+    /// begin before it (a new one, a resumed one, or a reserved one after it), and with no op
+    /// current no edit may be made, which would begin one: the edits made as an op would come
+    /// before those of an op older than it. Nothing was written.
+    #[error("op {0:?} is reserved: it begins first")]
+    OpReserved(crate::OpId),
+    /// The reserved op given isn't reserved on this store: reserved on another, begun, or
+    /// dropped ([`TileStore::drop_reserved_op`](super::TileStore::drop_reserved_op)).
+    #[error("op {0:?} isn't reserved on this store")]
+    NotReserved(crate::OpId),
+    /// The open strokes' pen-down data has reached its share of the budget
+    /// ([`TileStore::open_strokes_share`](super::TileStore::open_strokes_share)): no op is
+    /// reserved, or no shape installed for a reserved op, past it. The caller waits for the
+    /// strokes before to land, as a stroke begun while another lands did before ops could be
+    /// reserved. Nothing was kept.
+    #[error("the open strokes hold {held} bytes of pen-down data, their share is {share}")]
+    OpenStrokesFull {
+        /// The bytes the open strokes' pen-down data holds now, without what was refused.
+        held: usize,
+        /// Their share ([`TileStore::open_strokes_share`](super::TileStore::open_strokes_share)).
+        share: usize,
+    },
     /// A pin request can't be held within the budget, even with every unpinned slot freed.
     /// Nothing was evicted or pinned.
     #[error("pinning {tiles} tiles needs {needed} bytes of pool chunks; the budget is {budget}")]
@@ -199,6 +225,12 @@ pub enum Invariant {
     /// to make its positions from, where the store had just made sure of both.
     #[error("{0:?} has no pen-down shape to read")]
     NoPenDownShape(TileKey),
+    /// A write, or an op begun, was asked while this reserved op's pen-down shapes are read
+    /// ([`TileStore::read_pen_down_of`](super::TileStore::read_pen_down_of)): it would go to a
+    /// set of shapes other than the one asked for, or leave the reading reading one that is gone.
+    /// A bug of the caller's; nothing was done.
+    #[error("op {0:?}'s pen-down shapes are read: nothing is written or begun meanwhile")]
+    ReadingReserved(crate::OpId),
     /// A tile was named twice among the tasks of one round, which write one tile each.
     #[error("{0:?} is named twice in one round")]
     NamedTwice(TileKey),

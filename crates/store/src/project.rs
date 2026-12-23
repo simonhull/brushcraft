@@ -28,6 +28,19 @@
 //! save has only its fixed part left. The records it copies are part of the save: no save point
 //! names them until the save does, and if none ever does, the file discards them as it opens.
 //!
+//! # A save that fails
+//!
+//! After a failed sync the kernel may have dropped the unwritten pages, and a later sync proves
+//! nothing about them, so a save point past them could rest on a hole and open as damage. So a
+//! save, or a slice of one, that fails before its save point is durable cuts the project file back
+//! to its last save point **at once**, and the next save copies every edit again. At once, not
+//! before the next write: the Index of a save whose last sync failed reads back whole while the
+//! page cache has it, and a project closed and opened again would take it for a good save point. A
+//! cut that fails is tried again before the file is next written, which fails until it succeeds,
+//! and once more as the project lets the file go. If that fails too, the next open can't tell: the
+//! kernel reported the failed sync to the save, and won't again. Nor can a cut whose own sync
+//! fails, then succeeds when tried again, be strictly shown to be on disk.
+//!
 //! # Saving comes first
 //!
 //! **A save always succeeds if the project file can be written.** The recovery directory never
@@ -87,12 +100,14 @@
 //! What a restore gets is the recovery file's last durable save point. Whatever was appended
 //! after it, a flush cut short or tiles of the stroke in progress written back to make room,
 //! is discarded: a save point is the unit of durability, and replaying the tail could bring
-//! back half a stroke. A stroke whose dabs were still landing comes back from the dab journal
-//! that save point holds ([`Project::take_open_stroke`], [`Project::resume_stroke`]): its tiles
-//! as far as it had landed, its dabs not landed, and the surface it began on, all exact, to land
-//! the rest on; the app's landing gives the live result within half a quantization step per
-//! vertex it touches. At worst, about a second of placed dabs is lost, or, with a journal
-//! that can't be used, the dabs not landed.
+//! back half a stroke. The strokes whose dabs were still landing come back from the dab journal
+//! that save point holds ([`Project::take_open_strokes`], [`Project::resume_stroke`]), in op
+//! order: each one's tiles as far as it had landed, its dabs not landed, and the surface it began
+//! on (for a stroke begun behind one still landing, the surface that one leaves), all exact, to
+//! land the rest on, one stroke after another; the app's landing gives the live result within
+//! half a quantization step per vertex it touches. At worst, about a second of placed dabs is
+//! lost, or, with a journal that can't be used, the dabs not landed of that stroke and of every
+//! one after it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -250,17 +265,21 @@ pub enum ProjectError {
     /// stroke ended then, and its record is kept once. Nothing was recorded again.
     #[error("the stroke of op {0:?} has its record already")]
     AlreadyRecorded(OpId),
-    /// [`Project::journal_placed`] or [`Project::journal_landed`] with no stroke open: there is no
-    /// journal to add to. Nothing changed.
+    /// [`Project::journal_placed`] or [`Project::journal_landed`] with no stroke open, or
+    /// [`Project::journal_placed_after`] for a stroke not reserved here: there is no journal to
+    /// add to. Or [`Project::begin_stroke_after`] with no stroke open to begin after. Nothing
+    /// changed.
     #[error("no stroke is open to journal dabs for")]
     NoStroke,
     /// The open stroke's journal refused what it was given: a landed count that goes back or
     /// passes the dabs placed, or dabs past the last index a stroke counts. Nothing changed.
     #[error("the stroke's dab journal refused it")]
     Journal(#[from] JournalCountError),
-    /// [`Project::save`] or [`Project::save_as`] while the open stroke has dabs journalled and not
-    /// landed: a save lands every dab first, so the project file never depends on a journal.
-    /// Nothing was written; land them (or end the stroke), then save.
+    /// [`Project::save`] or [`Project::save_as`] while an open stroke has dabs journalled and not
+    /// landed, or a stroke is reserved behind the open one ([`Project::begin_stroke_after`]): a
+    /// save lands every dab first, so the project file never depends on a journal, and a save
+    /// moves the store off the open stroke's op, which the reserved stroke's waits behind.
+    /// Nothing was written; land them (or end the strokes), then save.
     #[error("the stroke's dabs are still landing")]
     StillLanding,
     /// [`Project::resume_stroke`] was given a stroke it can't resume: another op began since the
@@ -500,12 +519,15 @@ pub struct Project {
     stroke: Option<OpId>,
     /// The op of the last stroke record kept: a second record of it is refused.
     recorded: Option<OpId>,
-    /// What [`Project::restore`] found of a stroke still landing, until
-    /// [`Project::take_open_stroke`] takes it; `None` for a project not restored, or with none.
-    open_stroke: Option<Result<OpenStroke, JournalUnusable>>,
-    /// The stroke [`Project::restore`] found still landing, until it is resumed or the next op
-    /// begins: then [`Project::begin_stroke`] closes it in the file.
-    unresumed: Option<Unresumed>,
+    /// What [`Project::restore`] found of the strokes still landing, in op order, until
+    /// [`Project::take_open_strokes`] takes them; empty for a project not restored, or with
+    /// none.
+    open_strokes: Vec<Result<OpenStroke, JournalUnusable>>,
+    /// The strokes [`Project::restore`] found still landing, usable or not, in op order, each
+    /// until it is resumed, or a fresh op is handed out or the restored strokes are let go: then
+    /// [`Project::begin_stroke`], [`Project::begin_stroke_after`] or
+    /// [`Project::let_go_of_restored_strokes`] closes those left in the file.
+    unresumed: Vec<Unresumed>,
     /// Test hook: makes the next [`Project::resume_stroke`] fail at its last step, reopening the
     /// op, after its journal is seeded.
     #[cfg(test)]
@@ -626,11 +648,13 @@ impl Project {
     /// cut short, tiles of the stroke in progress) is discarded. The project's ops start past
     /// the newest edit of every recovery file of the project, as [`Project::open`]'s do.
     ///
-    /// A stroke still landing when the recovery file was last written is found then, its dabs
-    /// not landed and its pen-down surface read from the file, for the app to take
-    /// ([`Project::take_open_stroke`]) and land on ([`Project::resume_stroke`]). A journal that
-    /// can't be used never fails the restore: the restored tiles stand, and
-    /// [`Project::take_open_stroke`] says why.
+    /// The strokes still landing when the recovery file was last written are found then, in op
+    /// order, each one's dabs not landed and its pen-down surface read from the file, for the
+    /// app to take ([`Project::take_open_strokes`]) and land on, one after another
+    /// ([`Project::resume_stroke`]). A journal that can't be used never fails the restore: the
+    /// restored tiles stand, and [`Project::take_open_strokes`] says why. The ops handed out
+    /// from then on start past every op the journal names too: a stroke never resumed, which may
+    /// hold no edit, never has its op handed out again.
     ///
     /// # Errors
     ///
@@ -641,18 +665,26 @@ impl Project {
     /// can't be opened (the recovery file is held by a running instance:
     /// [`FileError::Locked`]); [`ProjectError::Cache`] if the store refuses `config.store`;
     /// [`ProjectError::Recovery`] if the writer's thread can't be started. The recovery file is
-    /// kept on error.
+    /// kept on error. [`ProjectError::Cache`] with [`CacheError::OpsExhausted`] if a batch names
+    /// its site's last op, so no op is left to hand out.
     pub fn restore(
         candidate: &RecoveryCandidate,
         config: ProjectConfig,
     ) -> Result<Self, ProjectError> {
         let mut project = Self::restore_tiles(candidate, config)?;
         let found = resume::find(&project.store);
-        project.unresumed = found
-            .as_ref()
-            .and_then(|found| found.as_ref().ok())
-            .map(OpenStroke::unresumed);
-        project.open_stroke = found;
+        project.store.skip_ops_past([found.newest_op])?;
+        let usable: Vec<OpId> = found
+            .strokes
+            .iter()
+            .filter_map(|found| found.as_ref().ok().map(OpenStroke::op))
+            .collect();
+        let marked = found.open.into_iter().map(|mut unresumed| {
+            unresumed.usable = usable.contains(&unresumed.op);
+            unresumed
+        });
+        project.unresumed = marked.collect();
+        project.open_strokes = found.strokes;
         Ok(project)
     }
 
@@ -800,8 +832,8 @@ impl Project {
             stranded: None,
             stroke: None,
             recorded: None,
-            open_stroke: None,
-            unresumed: None,
+            open_strokes: Vec::new(),
+            unresumed: Vec::new(),
             #[cfg(test)]
             fail_next_resume: false,
             #[cfg(test)]
@@ -827,34 +859,49 @@ impl Project {
     /// An error means the project isn't saved: it goes on as before, its edits unsaved, and
     /// saving again works. [`ProjectError::NoPath`] for a project never saved, or restored onto
     /// an earlier save point; [`ProjectError::Cache`] from installing prefetched tiles, or if
-    /// the save fails ([`CacheError::Save`]: the project file may hold the tiles without a save
-    /// point; saving again writes them again). Once the save point is written, only a store
+    /// the save fails ([`CacheError::Save`]): the project file is cut back to its last save point
+    /// then, before it is written again, and saving again writes every edit again (see the module
+    /// notes). [`ProjectError::Store`] if a cut an earlier failure left to make fails again, with
+    /// nothing written. Once the save point is written, only a store
     /// that can't be moved onto it fails the save: [`ProjectError::Cache`] if the rebase is
     /// refused, and the error of the fresh recovery file if no scratch file can be made in its
     /// place either. The project file holds the save point then, but the project goes on over
     /// the one before, and the next save saves its edits again.
     pub fn save(&mut self) -> Result<SaveOutcome, ProjectError> {
         let path = self.path.clone().ok_or(ProjectError::NoPath)?;
-        if self.store.is_landing() {
+        if self.must_land_first() {
             return Err(ProjectError::StillLanding);
         }
         let mut kept = self.prepare_save()?;
         let mut project = self.file.take().ok_or(ProjectError::NoPath)?;
-        let switched = self
-            .store
-            .save_into(&mut project)
-            .map_err(ProjectError::from)
-            .and_then(|saved| {
-                self.unreported.extend(saved.lost());
-                self.switch(saved, &project, &path)
-            });
+        let switched = self.write_save(&mut project).and_then(|saved| {
+            self.unreported.extend(saved.lost());
+            self.switch(saved, &project, &path)
+        });
         self.file = Some(project);
         if switched.is_err() {
-            // What the file holds past its last save point is in doubt, so it is all written again.
             self.store.forget_copied_ahead();
         }
         kept.extend(switched?);
         Ok(self.outcome(kept))
+    }
+
+    /// Writes the edits and their save point into `project`, the project file; if that fails, cuts
+    /// the file back to its last save point at once (see "A save that fails" in the module notes).
+    ///
+    /// # Errors
+    ///
+    /// [`ProjectError::Store`] if a cut left to make fails again, with nothing written;
+    /// [`ProjectError::Cache`] as [`TileStore::save_into`], whatever came of the cut then.
+    fn write_save(&mut self, project: &mut ProjectFile) -> Result<Saved, ProjectError> {
+        project.retry_discard()?;
+        self.store.save_into(project).map_err(|error| {
+            // The copies made ahead go with the cut.
+            self.store.forget_copied_ahead();
+            // A cut that fails is left for the next write, or the close; the save's error is told.
+            drop(project.discard_unsaved());
+            error.into()
+        })
     }
 
     /// A slice of the work of the next [`Project::save`], done ahead of it, for a caller that
@@ -874,7 +921,9 @@ impl Project {
     ///
     /// [`ProjectError::NoPath`] for a project never saved, or restored onto an earlier save
     /// point, as [`Project::save`] gives; [`ProjectError::Cache`] if a write to the project file
-    /// fails. The project goes on as before, and saving again works.
+    /// fails, which cuts the file back to its last save point as a failed save does, the slices
+    /// before it included; [`ProjectError::Store`] if such a cut is still to be made and fails
+    /// again. The project goes on as before, and saving again works.
     pub fn save_ahead(&mut self, deadline: Instant) -> Result<SaveAhead, ProjectError> {
         if self.path.is_none() {
             return Err(ProjectError::NoPath);
@@ -884,7 +933,12 @@ impl Project {
             return Ok(SaveAhead::Flushing);
         }
         let project = self.file.as_mut().ok_or(ProjectError::NoPath)?;
-        Ok(match self.store.copy_ahead(project, deadline)? {
+        project.retry_discard()?;
+        let copied = self.store.copy_ahead(project, deadline).inspect_err(|_| {
+            // As for a save: the store has forgotten the copies, and a cut that fails is left.
+            drop(project.discard_unsaved());
+        });
+        Ok(match copied? {
             Some(left) => SaveAhead::Copying(left),
             None => SaveAhead::Ready,
         })
@@ -892,7 +946,8 @@ impl Project {
 
     /// Saves the project as a new project file at `path`, with a new project id, and goes on
     /// with that one: every tile of the last save point copied (as records, not re-encoded),
-    /// then the edits since, then a save point. The old project file isn't written to.
+    /// then the edits since, then a save point. The old project file isn't written to, but to cut
+    /// off what a failed save left past its last save point, if that is still to be done.
     ///
     /// The file is written as a temporary file beside `path` and moved into place once its
     /// save point is durable, so `path` never names a half-written project. The move never
@@ -912,7 +967,7 @@ impl Project {
     /// [`Project::save`] once the new file is in place and durable: the project goes on with
     /// the old one then.
     pub fn save_as(&mut self, path: &Path) -> Result<SaveOutcome, ProjectError> {
-        if self.store.is_landing() {
+        if self.must_land_first() {
             return Err(ProjectError::StillLanding);
         }
         let path = std::path::absolute(path)?;
@@ -944,9 +999,27 @@ impl Project {
         kept.extend(self.switch(saved, &project, &path)?);
         // The switch has happened: the store reads the new project file, so the project holds
         // it, and saves go to it. The old project file closes here, and its lock goes with it.
+        self.finish_cut();
         self.file = Some(project);
         self.path = Some(path);
         Ok(self.outcome(kept))
+    }
+
+    /// Tries once more the cut a failed save left to make in the project file, if one is (see "A
+    /// save that fails" in the module notes), before the project lets the file go. Best effort: the
+    /// save's failure was told, and there is no later moment to try at.
+    fn finish_cut(&mut self) {
+        if let Some(file) = &mut self.file {
+            drop(file.retry_discard());
+        }
+    }
+
+    /// Whether a save must wait ([`ProjectError::StillLanding`]): an open stroke's dabs still
+    /// land, or a stroke is reserved behind the open one. A save ends the store's op, so the open
+    /// stroke could land no more before the reserved one's op began, and that one would begin
+    /// with the open stroke's journal still open: two strokes writing.
+    fn must_land_first(&self) -> bool {
+        self.store.is_landing() || self.store.oldest_reserved_op().is_some()
     }
 
     /// Fills `project`, the new file being written at `tmp`, with the last save point's tiles
@@ -1093,7 +1166,7 @@ impl Project {
     }
 
     /// Whether the project has work no save holds: any edit since the last save (or, for a
-    /// project never saved, any edit at all), dabs the open stroke placed and hasn't landed, or
+    /// project never saved, any edit at all), dabs an open stroke placed and hasn't landed, or
     /// a stroke a restore found still landing and nobody has resumed or closed yet. The last two
     /// may hold no tile edit (a stroke that has landed nothing), but they are work the recovery
     /// file keeps: a close must keep it ([`Project::close`]).
@@ -1103,9 +1176,11 @@ impl Project {
     /// holds none of its batches, and the stroke resumes no more. Resume it first to keep it.
     #[must_use]
     pub fn has_unsaved_edits(&self) -> bool {
+        let generation = self.store.generation();
         let unresumed = self
             .unresumed
-            .is_some_and(|unresumed| unresumed.generation == self.store.generation());
+            .iter()
+            .any(|unresumed| unresumed.usable && unresumed.generation == generation);
         self.store.has_unsaved_edits() || self.store.is_landing() || unresumed
     }
 
@@ -1208,33 +1283,31 @@ impl Project {
     /// failed for good is replaced, as for any call; an old file it couldn't delete is reported by
     /// the next call that reports ([`ProjectError::OldRecoveryKept`]), and so are tiles found lost.
     ///
+    /// A stroke begun while the last one still lands begins behind it instead
+    /// ([`Project::begin_stroke_after`]).
+    ///
     /// # Errors
     ///
-    /// [`ProjectError::Cache`] with [`CacheError::OpsExhausted`] if the site's ops are used up.
+    /// [`ProjectError::Cache`] with [`CacheError::OpsExhausted`] if the site's ops are used up,
+    /// or with [`CacheError::OpReserved`] while a stroke is reserved behind the open one (it
+    /// begins next, [`Project::begin_reserved_stroke`]): nothing changes then.
     pub fn begin_stroke(&mut self) -> Result<OpId, ProjectError> {
-        // Strokes don't overlap (see `crate::recovery`, "A stroke's first landing waits for its
-        // cut"): a stroke landing while the next begins would edit past the next one's cut. A
-        // stroke beginning while the last one lands is the next roadmap item, which must revisit
-        // this.
+        if let Some(reserved) = self.store.oldest_reserved_op() {
+            return Err(CacheError::OpReserved(reserved).into());
+        }
+        // Strokes write one at a time (see `crate::recovery`, "A stroke's first landing waits
+        // for its cut"): a stroke landing while the next begins would edit past the next one's
+        // cut. A stroke begun while the last one lands is reserved behind it instead
+        // (`Project::begin_stroke_after`), and begins its op once that one's has ended.
         debug_assert!(
             !self.store.is_landing(),
             "a stroke began while the last one's dabs were still landing"
         );
         // The stroke before ends here if it hasn't, its dabs counted landed, before the cut. So
-        // does a stroke a restore found still landing and nobody resumed: the file says so, or a
-        // second crash would offer it again over this op's edits.
+        // do the strokes a restore found still landing and nobody resumed: the file says so, or
+        // a second crash would offer them again over this op's edits.
         self.store.end_journal();
-        if let Some(unresumed) = self.unresumed.take()
-            && unresumed.generation == self.store.generation()
-        {
-            self.store.close_restored_journal(
-                unresumed.op,
-                unresumed.landed,
-                unresumed.placed,
-                unresumed.pen_down,
-                unresumed.dab_format,
-            );
-        }
+        self.close_unresumed();
         let pen_down = self.cut_before_op(Instant::now());
         let op = self.store.begin_op()?;
         self.store.begin_journal(op, pen_down);
@@ -1283,6 +1356,9 @@ impl Project {
     ///
     /// The stroke's pen-down shapes go once its record is kept
     /// ([`TileStore::release_pen_down`]): the next stroke reads the surface the stroke left.
+    /// With a stroke reserved behind it ([`Project::begin_stroke_after`]), its op ends too, so
+    /// that stroke's may begin ([`Project::begin_reserved_stroke`]); otherwise the store's op
+    /// stays its own until the next stroke begins, as it always has.
     ///
     /// # Errors
     ///
@@ -1318,7 +1394,7 @@ impl Project {
         self.recorded = Some(op);
         self.stroke = None;
         self.store.release_pen_down();
-        self.store.end_journal();
+        self.end_journal_and_op();
         self.end_stroke_at(Instant::now())
     }
 
@@ -1333,21 +1409,128 @@ impl Project {
     pub fn end_unrecorded_stroke(&mut self) -> Result<(), ProjectError> {
         self.stroke = None;
         self.store.release_pen_down();
-        self.store.end_journal();
+        self.end_journal_and_op();
         self.end_stroke_at(Instant::now())
     }
 
-    /// What [`Project::restore`] found of a stroke still landing when the recovery file was last
-    /// written, once: `None` if it found none (no journal, or its last stroke's dabs had all
-    /// landed), or for a project not restored, or once taken.
+    /// What [`Project::restore`] found of the strokes still landing when the recovery file was
+    /// last written, in op order, once: empty if it found none (no journal, or every stroke's
+    /// dabs had landed), or for a project not restored, or once taken.
     ///
-    /// `Some(Ok(stroke))` is a stroke to land on ([`Project::resume_stroke`]): its op, its dabs
-    /// not landed and its pen-down surface, read from the save point its batches name.
-    /// `Some(Err(why))` is a journal found and not used: the restored tiles stand, and the
-    /// stroke's dabs not landed are lost (see [`JournalUnusable`]). Either way the project is
-    /// open, its tiles as the recovery file's last save point holds them.
+    /// `Ok(stroke)` is a stroke to land on ([`Project::resume_stroke`]): its op, its dabs not
+    /// landed and its pen-down surface, read from the save point its batches name, or the
+    /// surface the stroke before it leaves. Resume them in op order, each once the one before
+    /// it has landed and ended ([`OpenStroke::after`]): resume the first, land every dab not
+    /// landed, end it ([`Project::end_unrecorded_stroke`]), then the next. `Err(why)` is a
+    /// journal found and not used: the restored tiles stand, and the stroke's dabs not landed are
+    /// lost (see [`JournalUnusable`]); every stroke after an unusable one is unusable too
+    /// ([`JournalUnusable::EarlierUnusable`]). Either way the project is open, its tiles as the
+    /// recovery file's last save point holds them.
+    ///
+    /// Any fresh op handed out ([`Project::begin_stroke`], [`Project::begin_stroke_after`], or one
+    /// the store begins for an edit) ends every stroke not resumed yet: none of them resumes after
+    /// it. The first two close them in the file.
+    pub fn take_open_strokes(&mut self) -> Vec<Result<OpenStroke, JournalUnusable>> {
+        std::mem::take(&mut self.open_strokes)
+    }
+
+    /// The oldest of [`Project::take_open_strokes`], the rest let go (they end once another op
+    /// is handed out, as any stroke never resumed): for an app that lands one restored stroke.
     pub fn take_open_stroke(&mut self) -> Option<Result<OpenStroke, JournalUnusable>> {
-        self.open_stroke.take()
+        self.take_open_strokes().into_iter().next()
+    }
+
+    /// Lets go of every stroke a restore found still landing and nobody has resumed: none of
+    /// them resumes from now on ([`Project::resume_stroke`] refuses them), and each is closed in
+    /// the file, its dabs not landed dropped, so a second crash's restore never offers it again.
+    /// Returns their ops, in op order.
+    ///
+    /// For an app that won't land them: a stroke resumed before them that dropped dabs, whose
+    /// surface they were placed on ([`Project::end_stroke_dropping_later`] lets them go itself),
+    /// or a choice not to finish them. A fresh op does as much ([`Project::begin_stroke`],
+    /// [`Project::begin_stroke_after`]).
+    pub fn let_go_of_restored_strokes(&mut self) -> Vec<OpId> {
+        self.close_unresumed()
+    }
+
+    /// Closes in the file every stroke a restore found still landing and nobody resumed, usable
+    /// or not, as a fresh op is handed out ([`Project::begin_stroke`],
+    /// [`Project::begin_stroke_after`]) or they are let go: their dabs not landed are dropped,
+    /// and a second crash's restore never offers them again over that op's edits, nor takes one
+    /// left open for a stroke before a later one's. Strokes found in a working file the project
+    /// has moved off since are in none it writes, and are let go. Returns the ops let go, in op
+    /// order.
+    pub(super) fn close_unresumed(&mut self) -> Vec<OpId> {
+        let generation = self.store.generation();
+        let found = std::mem::take(&mut self.unresumed);
+        let here = found
+            .iter()
+            .filter(|unresumed| unresumed.generation == generation);
+        for unresumed in here {
+            self.store.close_restored_journal(
+                unresumed.op,
+                unresumed.landed,
+                unresumed.placed,
+                unresumed.pen_down,
+                unresumed.dab_format,
+            );
+        }
+        found.iter().map(|unresumed| unresumed.op).collect()
+    }
+
+    /// The open stroke ends, and every stroke behind it goes, none of their dabs ever landing:
+    /// the strokes reserved behind it ([`Project::begin_stroke_after`]) and those a restore found
+    /// and nobody has resumed. For a stroke that dropped dabs (a store error in its landing): the
+    /// strokes behind it were placed on the surface it was to leave, which it won't, so none of
+    /// them may be landed, live or after a crash. Returns the ops let go, in op order.
+    ///
+    /// Everything happens in this call, on the owner thread, with no tick between: the strokes
+    /// behind it are let go first, their journals closed, every dab of them counted landed, and
+    /// then the stroke ends, as [`Project::end_stroke`] (with `record`) or
+    /// [`Project::end_unrecorded_stroke`] (without) ends it, its journal closed counting its
+    /// dropped dabs landed. So no flush writes the stroke's closing batch while one behind it is
+    /// still open naming it ([`PenDown::After`](crate::PenDown::After)), which a restore would
+    /// then land on the surface the stroke left, dabs missing.
+    ///
+    /// The tokens of the strokes reserved behind it are no longer reserved: give each back with
+    /// [`Project::drop_stroke_after`], which lets nothing more go.
+    ///
+    /// # Errors
+    ///
+    /// Refused, with nothing let go and the stroke still open: [`ProjectError::NoStroke`] with no
+    /// stroke open; as [`Project::end_stroke`] for a `record` it refuses
+    /// ([`ProjectError::NotTheStroke`], [`ProjectError::AlreadyRecorded`]). Once the strokes
+    /// behind are let go, as [`Project::end_stroke`] once its record is kept.
+    ///
+    /// # Panics
+    ///
+    /// While a reserved op's pen-down shapes are read, as
+    /// [`TileStore::drop_reserved_op`](crate::tiles::TileStore::drop_reserved_op).
+    pub fn end_stroke_dropping_later(
+        &mut self,
+        record: Option<&StrokeRecord>,
+    ) -> Result<Vec<OpId>, ProjectError> {
+        let open = self.stroke.ok_or(ProjectError::NoStroke)?;
+        if let Some(record) = record {
+            let op = record.op();
+            if self.recorded == Some(op) {
+                return Err(ProjectError::AlreadyRecorded(op));
+            }
+            if op != open {
+                return Err(ProjectError::NotTheStroke {
+                    record: op,
+                    stroke: self.stroke,
+                });
+            }
+        }
+        let mut dropped = self.store.drop_every_reserved_op();
+        dropped.extend(self.close_unresumed());
+        dropped.sort_unstable();
+        match record {
+            Some(record) => self.end_stroke(record)?,
+            None => self.end_unrecorded_stroke()?,
+        }
+        Ok(dropped)
     }
 
     /// [`Project::end_stroke`] at `now`.
@@ -1850,13 +2033,16 @@ impl Project {
 }
 
 /// Closes the recovery writer on the store: its last flushes are finished as far as they can
-/// be, and its subscription to the change feed is released. The recovery file is kept.
+/// be, and its subscription to the change feed is released. The recovery file is kept. Every close
+/// ends here, so this is also where a cut a failed save left to make in the project file is tried
+/// for the last time.
 impl Drop for Project {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
             // Nothing to report to; the recovery file holds whatever was durable.
             drop(writer.close(&mut self.store, Instant::now()));
         }
+        self.finish_cut();
     }
 }
 

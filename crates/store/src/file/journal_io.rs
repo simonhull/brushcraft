@@ -6,12 +6,10 @@
 //! of them. An op has many batches, one a flush, so unlike stroke records they are never
 //! deduplicated: each append is a flush's own.
 
-use std::os::unix::fs::FileExt;
-
 use super::error::FileError;
 use super::lock::Access;
 use super::{Loc, ProjectFile};
-use crate::journal::{DabBatch, MAX_JOURNAL_PAYLOAD};
+use crate::journal::{BatchHead, DabBatch, MAX_JOURNAL_PAYLOAD};
 use crate::record::{HEAD, Head, KIND_JOURNAL, TAIL, frame, verify};
 
 /// The longest framed batch: framing around the longest payload a writer makes.
@@ -67,8 +65,8 @@ impl ProjectFile {
     /// point holds them, so a sync before it must cover them: they move the open cut's named end,
     /// if one is open.
     ///
-    /// If the write fails, none of them is recorded (the bytes written past the end, if any, are
-    /// overwritten by the next append).
+    /// If the write fails, none of them is recorded (see
+    /// [`ProjectFile::append_bytes`]).
     ///
     /// # Errors
     ///
@@ -82,9 +80,7 @@ impl ProjectFile {
         if buffer.is_empty() {
             return Ok(());
         }
-        let start = self.end;
-        self.file.write_all_at(&buffer, start)?;
-        self.end += size(buffer.len())?;
+        let start = self.append_bytes(&buffer)?;
         let mut offset = start;
         for record in framed {
             let len = size(record.len())?;
@@ -131,6 +127,24 @@ impl ProjectFile {
         .ok_or(FileError::Damaged { offset: loc.offset })
     }
 
+    /// The fixed fields of the batch at `loc` (one of [`ProjectFile::batch_locations`]): its
+    /// whole record read and its checksum checked, as [`ProjectFile::read_batch`] does, but its
+    /// dabs never decompressed ([`DabBatch::decode_head`]). For a restore, which looks over every
+    /// batch to find the strokes left open.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectFile::read_batch`].
+    pub(crate) fn read_batch_head(&self, loc: Loc) -> Result<BatchHead, FileError> {
+        count_batch_read();
+        let raw = self.reader().read_record(loc)?;
+        match verify(&raw) {
+            Some((KIND_JOURNAL, payload)) => DabBatch::decode_head(payload).ok(),
+            _ => None,
+        }
+        .ok_or(FileError::Damaged { offset: loc.offset })
+    }
+
     /// The op of the stroke the file's journal leaves landing: that of its last batch, if that
     /// batch has dabs not landed (no closing batch came after). `None` with no batch, a last
     /// batch whose dabs have all landed, or one that doesn't read.
@@ -162,8 +176,16 @@ impl ProjectFile {
     /// greater. A stroke that has landed nothing has no tile record, so the head alone misses
     /// it; a restore brings it back all the same.
     ///
-    /// Every reader of a file's newest op takes it from here: the op generator, which must never
-    /// hand that stroke's op out again, and the recovery listing's last edit.
+    /// The op generator starts past it as a store opens the file, and the recovery listing's
+    /// last edit and a new session's ops ([`crate::Project::open`]) take it, all reading one
+    /// batch, never scanning the journal. It can understate the newest op the journal names: a
+    /// stroke begun behind one still landing has an op past it and no edit, and its last batch
+    /// may come before the other's. A restore moves the generator past every op its scan of the
+    /// batches meets, so it never hands such an op out again. The listing and a new session
+    /// don't need it: the listing's last edit only orders candidates, and a new session works
+    /// on a recovery file of its own, which never holds that stroke's batches; the op has no
+    /// record anywhere (it edited nothing), so another session handing it out makes no record
+    /// that meets one of it.
     pub(crate) fn last_op(&self) -> Option<crate::OpId> {
         self.head().max(self.landing_stroke())
     }

@@ -115,8 +115,10 @@ pub(crate) struct Book {
 }
 
 impl Book {
-    /// A book of `buffers` free buffers and no dab counted.
-    const fn new(buffers: usize) -> Self {
+    /// A book of `buffers` free buffers and no dab counted: a stroke's at its first dab over a
+    /// store reserving that many ([`Stroke::begin_frame`]; a book whose every tile is released
+    /// decides the same, whatever dabs it counted before).
+    pub(crate) const fn new(buffers: usize) -> Self {
         Self {
             dab: 0,
             held: BTreeMap::new(),
@@ -165,6 +167,19 @@ impl Book {
     /// Whether `key` holds state now.
     pub(crate) fn holds(&self, key: &TileKey) -> bool {
         self.held.contains_key(key)
+    }
+
+    /// Whether dabs that edit only tiles of `edited` give every tile they edit state without
+    /// releasing any: the tiles of `edited` (distinct) holding none number at most the buffers
+    /// free.
+    ///
+    /// Then every grant they make is [`Grant::Held`] for a tile holding state, and
+    /// [`Grant::Taken`] at the first edit of one that doesn't, never [`Grant::Without`]: a buffer
+    /// is released only when none is free and an edited tile needs one, and each tile takes at
+    /// most one. Which dabs edit which tiles, and in what order, doesn't matter.
+    pub(crate) fn has_room_for<'k>(&self, edited: impl IntoIterator<Item = &'k TileKey>) -> bool {
+        let unheld = edited.into_iter().filter(|key| !self.holds(key)).count();
+        unheld <= self.free
     }
 
     /// Releases every tile: a new stroke begins.
@@ -276,6 +291,29 @@ impl Stroke {
         self.tiles.get(key)
     }
 
+    /// The state the next dab of the stroke of op `op` over `store` goes on from: this one if it
+    /// is that stroke's, the store's, with `op` the store's current op and the op the state last
+    /// wrote in ([`Stroke::end_dab`]); `None` if the next dab starts afresh
+    /// ([`Stroke::begin_frame`] releases every tile when it finds another store or op).
+    ///
+    /// A stroke whose op hasn't written yet (one not begun, or one waiting on the stroke before
+    /// it) never matches: its first dab finds the state at another op, and releases it. Nor does
+    /// an op that isn't current: the store's op will have changed before it writes again.
+    pub(crate) fn continued(&self, store: &TileStore, op: OpId) -> Option<&Self> {
+        let current = store.current_op() == Some(op);
+        (current && self.store == store.id() && self.op == Some(op)).then_some(self)
+    }
+
+    /// The book the next dab of the stroke of op `op` over `store` counts on: this stroke's if it
+    /// goes on ([`Stroke::continued`]), else a fresh one of the store's reservation, every buffer
+    /// free, as [`Stroke::begin_frame`] leaves it.
+    pub(crate) fn book_for(&self, store: &TileStore, op: OpId) -> Book {
+        self.continued(store, op).map_or_else(
+            || Book::new(store.stroke_tiles()),
+            |stroke| stroke.book.clone(),
+        )
+    }
+
     /// The stroke's bookkeeping as it is now: a frame makes its dabs' decisions on a copy (see
     /// [`Book`]).
     pub(crate) const fn book(&self) -> &Book {
@@ -333,9 +371,10 @@ impl Stroke {
         self.end_dab(store);
     }
 
-    /// How many tiles' state the stroke holds now.
-    #[cfg(test)]
-    pub(crate) fn tiles_held(&self) -> usize {
+    /// How many tiles' state the stroke holds now: for tests and measurements.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn tiles_held(&self) -> usize {
         self.tiles.len()
     }
 

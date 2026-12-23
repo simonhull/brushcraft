@@ -31,13 +31,13 @@
 //!    run is applied tile by tile (see "Tile by tile"):
 //!    - **Brush and edit**: each of the run's tiles, on the store's workers, takes every dab of the
 //!      run that reaches it, in order, on a copy of its own corrections: `brush`'s draw action
-//!      ([`brush::draw_imprint`], [`brush::draw_move`]) gives each vertex within the radius at
-//!      pen-down its move, its displacement along the dab's normal (its area normal: one direction
-//!      for every vertex), and the move is written in the vertex's tangent frame ([`frame_delta`],
-//!      the frames of the prediction the store keeps of it, [`TileStore::kept_prediction`]) as its
-//!      delta; the vertex's correction is set to the value the stroke builds for it, the correction
-//!      it first found there plus every delta since (see [`Stroke`]), so the stored value is
-//!      rounded to the tile's quantization once per stroke, not once per dab.
+//!      ([`brush::draw_imprint`], [`Draw::moved`]) gives each vertex within the radius at pen-down
+//!      its move, its displacement along the dab's normal (its area normal: one direction for every
+//!      vertex), and the move is written in the vertex's tangent frame ([`frame_delta`], the frames
+//!      of the prediction the store keeps of it, [`TileStore::kept_prediction`]) as its delta; the
+//!      vertex's correction is set to the value the stroke builds for it, the correction it first
+//!      found there plus every delta since (see [`Stroke`]), so the stored value is rounded to the
+//!      tile's quantization once per stroke, not once per dab.
 //!    - **Write**: the pen-down shapes of the tiles reached for the first time are kept; the tiles
 //!      are written back whole, together ([`TileStore::replace_corrections`]); the stroke's state
 //!      takes what the run did ([`Stroke::end_frame`]).
@@ -144,7 +144,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::AddAssign;
 use std::time::{Duration, Instant};
 
-use brush::{Imprint, Smoothstep, draw_imprint, draw_move};
+use brush::{Imprint, Smoothstep, draw_imprint};
 use geom::{Prediction, TileKey, Vec3};
 use store::{
     CacheError, Evaluation, IndexError, MadePenDown, ParentSlots, PenDownMaker, PenDownShape,
@@ -153,13 +153,16 @@ use store::{
 use stroke::Dab;
 use thiserror::Error;
 
-use self::replay::{Plan, Run, TileOutcome};
+use self::replay::TileOutcome;
+pub(crate) use self::replay::{Plan, Run, Stopped, TileInput, replay_tile};
+use crate::action::{Action, Draw};
 use crate::draw::{DrawParamsError, check_dab};
+use crate::future::FutureError;
 use crate::state::{Book, Stroke, TileStroke};
 
 mod replay;
 
-/// Why [`apply_dabs`] or [`draw_step`](crate::draw_step) failed.
+/// Why [`apply_dabs`], [`draw_step`](crate::draw_step) or [`Futures`](crate::Futures) failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SculptError {
@@ -179,6 +182,9 @@ pub enum SculptError {
     /// The spatial index couldn't be brought up to date.
     #[error("updating the spatial index failed")]
     Index(#[from] IndexError),
+    /// A tile's future couldn't be made ([`crate::Futures`]).
+    #[error("a tile's future couldn't be made")]
+    Future(#[from] FutureError),
 }
 
 /// How long each phase of an [`apply_dabs`] or a [`draw_step`](crate::draw_step) took (see the
@@ -283,7 +289,7 @@ impl AddAssign for ApplyStats {
 /// module notes), the falloff [`Smoothstep`] made as hard as the dab's hardness
 /// ([`brush::Hardened`]), and `index` is brought up to date once for the frame (see the module
 /// notes for the phases). The normal is the dab's area normal, as placement takes it: one
-/// direction for every vertex the dab moves ([`brush::draw_move`]).
+/// direction for every vertex the dab moves (the draw action's move, `Draw::moved`).
 ///
 /// Each dab's values are taken as final: `strength` is the displacement at its centre in model
 /// units, `hardness` in `0..=1` (`0`, the plain falloff), the normal any finite, non-zero vector
@@ -744,13 +750,14 @@ fn replay_run(
     let inputs = replay::inputs(store, keys, given)?;
     let run = Run {
         imprints,
+        numbers: None,
         plan,
-        stroke,
+        stroke: Some(stroke),
         topology: store.mesh().topology(),
         #[cfg(test)]
         break_twins: replay::injected(store.id(), replay::Fault::BreakTwins),
     };
-    Some(store.par_map(&inputs, |&input| replay::replay_tile(run, input)))
+    Some(store.par_map(&inputs, |&input| replay_tile(run, input)))
 }
 
 /// Takes a run's `outcomes` (in key order), its tiles written, as done.
@@ -1252,7 +1259,7 @@ pub(crate) fn brush_tile(
     }
 }
 
-/// `imprint`'s move of a vertex whose displacement is `w` ([`brush::draw_move`]: `w` along the
+/// `imprint`'s move of a vertex whose displacement is `w` ([`Draw::moved`]: `w` along the
 /// dab's normal), written in the vertex's tangent `frame`: the delta its correction takes.
 ///
 /// The frame is orthonormal, so the components are the move's along its axes, and the corrected
@@ -1261,7 +1268,7 @@ pub(crate) fn brush_tile(
 /// the same bits; and a vertex shared by several tiles has the same frame in each, so every copy
 /// gets the same delta.
 pub(crate) fn frame_delta(frame: &geom::Frame, imprint: &Imprint, w: f32) -> Vec3 {
-    let [x, y, z] = draw_move(imprint, w);
+    let [x, y, z] = Draw::moved(imprint, w);
     let moved = Vec3::new(x, y, z);
     Vec3::new(
         frame.t().dot(moved),
