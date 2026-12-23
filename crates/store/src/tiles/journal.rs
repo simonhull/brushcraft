@@ -64,8 +64,9 @@
 //! its surface is the one the stroke before it leaves, which its batches name
 //! ([`PenDown::After`]), so they are cut from the first flush on. Its own cut is taken as its op
 //! begins, once the op before has ended, as any stroke's is ([`TileStore::journal_op_began`]);
-//! once that cut settles its later batches name its save point, never `After` again. It lands
-//! nothing before that cut either, and the flush after the cut starts only once the cut has
+//! once that cut settles its later batches name its save point, never `After` again (nor unknown,
+//! which a roll-over may have left them naming meanwhile, see "Onto a fresh working file"). It
+//! lands nothing before that cut either, and the flush after the cut starts only once the cut has
 //! settled, so a batch counting any of its dabs landed always names its own save point. Its
 //! pen-down becomes unknown only as any stroke's does (its cut abandoned, or a save or a roll-over
 //! it isn't carried through); no flush abandoned makes an `After` unknown, as it waits on none.
@@ -117,7 +118,9 @@
 //! dabs not landed again, its pen-down unknown, and theirs still name it, as unusable as it is.
 //! With no writing stroke (the one before has ended, the reserved one's op not yet begun), a
 //! reserved stroke's next flush writes its dabs again naming its surface unknown, as the
-//! roll-over names no save point of the surface the stroke before left.
+//! roll-over names no save point of the surface the stroke before left. That lasts until its own
+//! cut, taken as its op begins, settles: its later batches name that cut's save point, and as it
+//! landed nothing before, a restore takes them at their word (see `crate::project::resume`).
 //!
 //! # Memory and cost
 //!

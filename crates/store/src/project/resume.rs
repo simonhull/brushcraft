@@ -51,7 +51,10 @@
 //! A stroke's **pen-down surface** is what its batches name ([`PenDown`]), never one found from
 //! the order of ops. Its batches may go from naming the stroke before it
 //! ([`PenDown::After`], while it was begun behind that one and its own cut wasn't durable) to a
-//! save point, never back; its last batch's names it.
+//! save point, never back; its last batch's names it. They may also go to a save point from
+//! unknown ([`PenDown::Unknown`]), while they count no dab landed: a roll-over after the stroke
+//! before ended, and before this one's op began, leaves its surface in no save point the fresh
+//! file names, until its own cut, taken before it lands anything, holds it (see [`follows`]).
 //!
 //! - **A save point** ([`PenDown::Base`] or [`PenDown::At`]): a tile whose record at the restored
 //!   save point is the one it had there is its own pen-down shape (the stroke never changed it).
@@ -566,10 +569,16 @@ impl Opened {
 
 /// Whether `after`, a stroke's batch, follows `before`, its batch just before it in the file.
 ///
-/// They must agree on the rows' format (see the module notes), the pen-down stays or goes from the
-/// stroke before ([`PenDown::After`]) to a save point (or unknown), never back or elsewhere, the
-/// landed count never goes back, and `after` starts at the later of the dabs `before` placed and
-/// its own landed count.
+/// They must agree on the rows' format (see the module notes), the pen-down stays or goes on
+/// towards a save point, never back or elsewhere, the landed count never goes back, and `after`
+/// starts at the later of the dabs `before` placed and its own landed count.
+///
+/// The pen-down goes from the stroke before ([`PenDown::After`]) to a save point or unknown, and
+/// from unknown ([`PenDown::Unknown`]) to a save point only if `before` counts no dab landed. A
+/// stroke lands nothing until its own cut is taken, so one that waited through a roll-over had
+/// changed no tile when it said unknown, and the save point it names later is that cut, which
+/// holds the surface it found. Once a dab has landed on an unknown surface, no later save point
+/// can hold that surface: a batch naming one is wrong.
 ///
 /// # Errors
 ///
@@ -579,6 +588,7 @@ fn follows(before: &BatchHead, after: &BatchHead) -> Result<(), JournalUnusable>
     let pen_down_holds = match (before.pen_down, after.pen_down) {
         (was, now) if was == now => true,
         (PenDown::After(_), PenDown::At(_) | PenDown::Base | PenDown::Unknown) => true,
+        (PenDown::Unknown, PenDown::At(_) | PenDown::Base) => before.landed == 0,
         _ => false,
     };
     let agree =
