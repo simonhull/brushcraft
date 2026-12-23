@@ -65,7 +65,7 @@
 //! flush's cut holds every earlier op's edits and none of its own (see `crate::recovery`, and
 //! `crate::Project::may_land`). The save point is
 //! named, never found from the order of ops, because the save point just before a stroke's op may
-//! have been cut midway through the stroke before it. A batch whose pen-down is
+//! have been cut midway through the stroke before it. A stroke whose last batch's pen-down is
 //! [`PenDown::Unknown`] can't be restored: the tiles restore alone.
 //!
 //! # A stroke begun while the one before it lands
@@ -77,9 +77,12 @@
 //! its surface, so its batches name the stroke before instead ([`PenDown::After`]): its surface is
 //! what that stroke's dabs, every one of them, leave. Once its cut is durable, its later batches
 //! name that save point ([`PenDown::At`]). A stroke's batches go from `After` to a save point,
-//! never back; a stroke with an `After` lands nothing before its own cut, so every batch counting
-//! a dab of it landed names a save point. The stroke before is always of the same site and an
-//! earlier op, and the reader refuses any other.
+//! never back. A roll-over once the stroke before has ended, and before this one's op begins,
+//! leaves them [`PenDown::Unknown`] meanwhile: they go from that to the save point of its cut too,
+//! in a batch of no dabs if it places none, and a restore takes that only if no dab was counted
+//! landed before (see `crate::project::resume`). A stroke with an `After` lands nothing before its
+//! own cut, so every batch counting a dab of it landed names a save point. The stroke before is
+//! always of the same site and an earlier op, and the reader refuses any other.
 
 use thiserror::Error;
 
@@ -118,8 +121,10 @@ pub enum PenDown {
     /// The save point (Index) at this offset in the recovery file holds it.
     At(u64),
     /// No save point holds it: the flush that was to was abandoned, or the stroke began before
-    /// the recovery file's own start (a save, or a roll-over, in the middle of the stroke). The
-    /// stroke's journal can't be restored.
+    /// the recovery file's own start (a save, or a roll-over, in the middle of the stroke), or it
+    /// waits, its op not begun, through a roll-over after the stroke before it ended. The stroke's
+    /// journal can't be restored, unless, as in that last case, it had landed nothing and a later
+    /// batch names its own cut (see the module notes).
     Unknown,
     /// The stroke began while the stroke made as this op still landed, and its own pen-down cut
     /// isn't durable yet: its pen-down surface is the one that stroke leaves once every dab of it

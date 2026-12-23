@@ -40,7 +40,11 @@
 //! flight; each is named ([`CutId`]), so a pen-down can name the flush that holds it.
 //!
 //! A batch is due while a dab placed isn't written, or the landed count moved since the last
-//! batch: then a batch of no dabs carries the count alone. A stroke none of whose batches is in
+//! batch: then a batch of no dabs carries the count alone. One of no dabs is due too when the last
+//! batch says the pen-down surface is unknown and a save point has come to hold it (see "Onto a
+//! fresh working file"): until the file names that save point, a restore can't use the journal,
+//! though every dab is in it. A last batch naming the stroke before needs none, as a restore finds
+//! the surface from that. A stroke none of whose batches is in
 //! the file, or in flight, and whose dabs have all landed is due none: its tiles hold every dab.
 //!
 //! # The pen-down save point
@@ -119,8 +123,9 @@
 //! With no writing stroke (the one before has ended, the reserved one's op not yet begun), a
 //! reserved stroke's next flush writes its dabs again naming its surface unknown, as the
 //! roll-over names no save point of the surface the stroke before left. That lasts until its own
-//! cut, taken as its op begins, settles: its later batches name that cut's save point, and as it
-//! landed nothing before, a restore takes them at their word (see `crate::project::resume`).
+//! cut, taken as its op begins, settles: a batch naming that cut's save point is due at once, with
+//! no dab placed or landed since, and as the stroke landed nothing before, a restore takes it at
+//! its word (see `crate::project::resume`).
 //!
 //! # Memory and cost
 //!
@@ -251,6 +256,8 @@ struct Written {
     placed: u32,
     /// The last batch's landed count.
     landed: u32,
+    /// The pen-down surface the last batch names, which a restore reads.
+    pen_down: PenDown,
 }
 
 /// One stroke's journal: its dabs not yet landed, the counts, what the working file holds, and
@@ -386,13 +393,17 @@ impl Journal {
     }
 
     /// Whether a batch is due (see the module notes): with its pen-down settled, a dab placed and
-    /// neither written nor landed, or a landed count that moved since the last batch written.
+    /// neither written nor landed, a landed count that moved since the last batch written, or a
+    /// save point holding the surface that batch said was unknown.
     fn is_due(&self) -> bool {
-        self.settled().is_some()
-            && (self.unwritten_from() < self.placed
-                || self
-                    .reached()
-                    .is_some_and(|reached| reached.landed != self.landed))
+        self.settled().is_some_and(|pen_down| {
+            let now_known = matches!(pen_down, PenDown::Base | PenDown::At(_));
+            self.unwritten_from() < self.placed
+                || self.reached().is_some_and(|reached| {
+                    reached.landed != self.landed
+                        || (now_known && reached.pen_down == PenDown::Unknown)
+                })
+        })
     }
 
     /// Whether the journal has anything left to write: a batch due, or a cut in flight. An ended
@@ -403,9 +414,9 @@ impl Journal {
     }
 
     /// The journal's cut, if a batch is due: the batches of the dabs neither written nor in
-    /// flight, at most [`MAX_JOURNAL_DABS`] each (one of no dabs if only the landed count moved),
-    /// each with the landed count as it is now, the stroke's pen-down save point and its rows'
-    /// format, and what the file holds once they are in it.
+    /// flight, at most [`MAX_JOURNAL_DABS`] each (one of no dabs if only the landed count moved or
+    /// the pen-down became known), each with the landed count as it is now, the stroke's pen-down
+    /// save point and its rows' format, and what the file holds once they are in it.
     ///
     /// This copies the rows not yet written, on the calling thread.
     ///
@@ -459,6 +470,7 @@ impl Journal {
         let reached = Written {
             placed: first,
             landed: self.landed,
+            pen_down,
         };
         Ok((batches, reached))
     }
@@ -636,7 +648,11 @@ impl TileStore {
             .and_then(|count| landed.checked_add(count))
             .ok_or(JournalCountError::PastLastIndex)?;
         self.journals.close_begun();
-        let written = Written { placed, landed };
+        let written = Written {
+            placed,
+            landed,
+            pen_down,
+        };
         self.journals.push(Journal {
             op,
             placed,
@@ -672,7 +688,12 @@ impl TileStore {
         dab_format: u32,
     ) -> Result<(), JournalCountError> {
         let placed = u32::try_from(rows.len()).or(Err(JournalCountError::PastLastIndex))?;
-        let written = Written { placed, landed: 0 };
+        let after = PenDown::After(earlier);
+        let written = Written {
+            placed,
+            landed: 0,
+            pen_down: after,
+        };
         self.journals.push(Journal {
             op,
             placed,
@@ -681,7 +702,7 @@ impl TileStore {
             written: Some(written),
             in_flight: None,
             pen_down: PenDownPoint::Reserved,
-            before_cut: Some(PenDown::After(earlier)),
+            before_cut: Some(after),
             dab_format,
             begun_at: None,
         });
@@ -715,7 +736,11 @@ impl TileStore {
             placed,
             landed: placed,
             rows: VecDeque::new(),
-            written: Some(Written { placed, landed }),
+            written: Some(Written {
+                placed,
+                landed,
+                pen_down,
+            }),
             in_flight: None,
             pen_down: PenDownPoint::Known(pen_down),
             before_cut: None,

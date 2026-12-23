@@ -7,7 +7,7 @@
 
 use super::roll_over::{crash_now, fail_and_roll_over, landing_with_shapes};
 use super::*;
-use crate::tiles::ReservedOp;
+use crate::tiles::{PenDownPoint, ReservedOp};
 
 /// A stroke begun behind the newest open one: its op reserved, its dabs journalled, none landed.
 pub(super) struct Behind {
@@ -322,67 +322,282 @@ fn a_stroke_begun_after_the_one_before_ended_restores_from_its_own_cut() {
     assert_restores_finished(&dir, &map);
 }
 
-/// Asserts that a stroke waiting through a roll-over is restored whole after a crash.
+/// A project whose stroke b waited, its op not begun, through a roll-over.
 ///
-/// Stroke b waits, its op not begun, when the project rolls over after the stroke before it has
-/// ended; then it begins, and `landed` of its dabs land before the crash. A restore must offer it
-/// and land the rest where the live project would have. The edits are from `seed`.
-///
-/// The fresh file names no save point for the surface b waits on, so b's first batch there says
-/// it is unknown; the ones after b's own cut name that cut.
-fn assert_waiting_stroke_survives_a_roll_over(seed: u64, landed: u32) {
-    let dir = TestDir::new();
-    let mut map = CorrectionMap::new();
-    let mut project = new_project(&dir);
+/// The stroke before it, a, has landed 20 dabs and ended, into `map`; b has placed 5 of its 8.
+/// The fresh file names no save point for the surface b waits on, so its one batch there says it
+/// is unknown. The edits are from `seed`.
+fn waiting_through_a_roll_over(
+    dir: &TestDir,
+    map: &mut CorrectionMap,
+    seed: u64,
+) -> (Project, Behind) {
+    let mut project = new_project(dir);
     let mut a = begin_on_top(&mut project, 20, seed);
     a.place(&mut project, 20);
     let mut b = Behind::begin(&mut project, 8, seed + 1);
     b.place(&mut project, 3);
-    a.land(&mut project, &mut map, 20);
+    a.land(&mut project, map, 20);
     project.end_unrecorded_stroke().unwrap();
     flush(&mut project);
     b.place(&mut project, 2);
     fail_and_roll_over(&mut project);
     flush(&mut project);
-    let b_op = b.op();
-    let unknown = batch_at(b_op, PenDown::Unknown, 0..5, 0).with_dab_format(FORMAT);
-    assert_eq!(batches(&mut project), vec![unknown.clone()], "b waits");
+    assert_eq!(batches(&mut project), vec![unknown(b.op())], "b waits");
+    (project, b)
+}
 
+/// The batch a stroke `op` waiting through a roll-over ([`waiting_through_a_roll_over`]) has.
+fn unknown(op: OpId) -> DabBatch {
+    batch_at(op, PenDown::Unknown, 0..5, 0).with_dab_format(FORMAT)
+}
+
+/// Begins the op of `b`, the stroke before it ended: it is the open stroke from now on.
+fn begin_op(project: &mut Project, b: Behind) -> Stroke {
+    let op = b.op();
     let begun = project.begin_reserved_stroke(b.reserved);
-    assert_eq!(begun.map_err(|e| e.into_parts().1).unwrap(), b_op);
-    let mut b = Stroke {
-        op: b_op,
+    assert_eq!(begun.map_err(|e| e.into_parts().1).unwrap(), op, "its op");
+    Stroke {
+        op,
         edits: b.edits,
-        placed: 5,
+        placed: b.placed,
         landed: 0,
-    };
-    project.wait_to_land().unwrap();
-    flush(&mut project);
-    b.place(&mut project, 3);
-    flush(&mut project);
-    let written = batches(&mut project);
+    }
+}
+
+/// The save point the last batch of `project`'s recovery file names.
+fn last_named(project: &mut Project) -> u64 {
+    let written = batches(project);
     let Some(PenDown::At(cut)) = written.last().map(DabBatch::pen_down) else {
         panic!("its own cut last: {written:?}");
     };
-    let own_cut = batch_at(b_op, PenDown::At(cut), 5..8, 0).with_dab_format(FORMAT);
-    assert_eq!(written, vec![unknown, own_cut], "unknown, then its own cut");
+    cut
+}
+
+/// Crashes `project` and asserts that a restore offers its one open stroke, `b`, whole.
+///
+/// Its batches name the save point at `cut`, and `map` holds the dabs landed. The rest must land
+/// where the live project would have put them.
+fn assert_crash_restores(
+    dir: &TestDir,
+    project: Project,
+    b: &Stroke,
+    map: &mut CorrectionMap,
+    cut: u64,
+) {
+    crash_now(project);
+    let mut restored = restore(dir);
+    assert_tiles(&mut restored, map, "a, and b's dabs landed");
+    let [open]: [OpenStroke; 1] = usable(restored.take_open_strokes()).try_into().unwrap();
+    assert_eq!((open.op(), open.landed()), (b.op, b.landed), "b alone");
+    assert_eq!(open.dabs(), dabs(b.landed..b.placed), "its dabs not landed");
+    assert_eq!(open.pen_down(), PenDown::At(cut), "its own cut");
+    assert_eq!(open.after(), None, "nothing to wait for");
+    resume_and_land(&mut restored, open, &b.edits, map);
+    crash::poll_until_idle(&mut restored);
+    assert_tiles(&mut restored, map, "every dab of a, then of b");
+    restored.close(true).unwrap();
+    assert_restores_finished(dir, map);
+}
+
+/// Asserts that a stroke waiting through a roll-over, which then begins, places 3 more dabs and
+/// lands `landed`, is restored whole after a crash. The edits are from `seed`.
+fn assert_waiting_stroke_survives_a_roll_over(seed: u64, landed: u32) {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, seed);
+    let mut b = begin_op(&mut project, waiting);
+    project.wait_to_land().unwrap();
+    b.place(&mut project, 3);
+    flush(&mut project);
+    let cut = last_named(&mut project);
+    let own_cut = batch_at(b.op, PenDown::At(cut), 5..8, 0).with_dab_format(FORMAT);
+    assert_eq!(
+        batches(&mut project),
+        vec![unknown(b.op), own_cut],
+        "unknown, then its own cut"
+    );
     b.land(&mut project, &mut map, landed);
     flush(&mut project);
     assert!(project.open_stroke_restorable(), "the app is told it is");
-    crash_now(project);
+    assert_crash_restores(&dir, project, &b, &mut map, cut);
+}
 
+#[test]
+fn a_waiting_stroke_whole_before_the_roll_over_is_restorable_once_its_op_begins() {
+    // Nothing is placed or landed after its op begins, so no dab or count carries its own cut.
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 172);
+    let b = begin_op(&mut project, waiting);
+    project.wait_to_land().unwrap();
+    flush(&mut project);
+    assert!(project.open_stroke_restorable(), "the app is told it is");
+    assert!(project.flushed(), "and that the file holds it");
+    let settled = project.store().open_pen_down();
+    let Some(PenDownPoint::Known(PenDown::At(cut))) = settled else {
+        panic!("its own cut is durable: {settled:?}");
+    };
+    assert_crash_restores(&dir, project, &b, &mut map, cut);
+}
+
+/// The batch of no dabs that says stroke `op`'s surface, unknown until then ([`unknown`]), is the
+/// save point at `cut`.
+fn now_known(op: OpId, cut: u64) -> DabBatch {
+    batch_at(op, PenDown::At(cut), 5..5, 0).with_dab_format(FORMAT)
+}
+
+/// Asserts that the frame loop's calls alone flush the batch naming a waiting stroke's own cut.
+///
+/// It is written once, and the project isn't flushed before. `unflushed` more dabs are placed
+/// before the stroke's op begins, so with some its cut is a flush's, and with none it is the save
+/// point the file has. The edits are from `seed`.
+fn assert_own_cut_flushes_by_itself(seed: u64, unflushed: u32) {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, mut waiting) = waiting_through_a_roll_over(&dir, &mut map, seed);
+    waiting.place(&mut project, unflushed);
+    let b = begin_op(&mut project, waiting);
+    assert!(!project.flushed(), "its own cut isn't in a batch yet");
+    crash::poll_until_idle(&mut project);
+    assert!(project.open_stroke_restorable(), "its cut is durable");
+    assert!(!project.flushed(), "but no batch names it");
+
+    // A tick starts the flush, held in flight with the batch in its cut.
+    let later = Instant::now() + FLUSH_INTERVAL * 2;
+    project.writer.as_ref().unwrap().pause(true);
+    project.tick(later).unwrap();
+    assert!(!project.writer.as_ref().unwrap().is_idle(), "in flight");
+    assert!(!project.store().has_journal_work(), "not due twice");
+    assert!(!project.flushed(), "not durable yet");
+    project.writer.as_ref().unwrap().pause(false);
+    crash::poll_until_idle(&mut project);
+    assert!(project.flushed(), "durable");
+    let cut = last_named(&mut project);
+    let written = batches(&mut project);
+    let last = batch_at(b.op, PenDown::At(cut), b.placed..b.placed, 0).with_dab_format(FORMAT);
+    assert_eq!(written.last(), Some(&last), "of no dabs");
+    let naming_it = written
+        .iter()
+        .filter(|batch| batch.pen_down() == PenDown::At(cut));
+    assert_eq!(naming_it.count(), 1, "{written:?}");
+
+    let points = project.store().working().save_points().unwrap();
+    project.tick(later + FLUSH_INTERVAL * 2).unwrap();
+    assert!(project.writer.as_ref().unwrap().is_idle(), "nothing due");
+    flush(&mut project);
+    assert_eq!(batches(&mut project), written, "written once");
+    assert_eq!(
+        project.store().working().save_points().unwrap(),
+        points,
+        "no flush since"
+    );
+    assert_crash_restores(&dir, project, &b, &mut map, cut);
+}
+
+#[test]
+fn a_waiting_stroke_s_own_cut_is_flushed_once_with_no_dab_placed_or_landed_since() {
+    assert_own_cut_flushes_by_itself(174, 0);
+    assert_own_cut_flushes_by_itself(176, 2);
+}
+
+#[test]
+fn a_waiting_stroke_restored_after_its_own_cut_writes_nothing_until_it_lands() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 184);
+    drop(begin_op(&mut project, waiting));
+    flush(&mut project);
+    crash_now(project);
     let mut restored = restore(&dir);
-    assert_tiles(&mut restored, &map, "a, and b's dabs landed");
+    let written = batches(&mut restored);
     let [open]: [OpenStroke; 1] = usable(restored.take_open_strokes()).try_into().unwrap();
-    assert_eq!((open.op(), open.landed()), (b_op, landed), "b alone");
-    assert_eq!(open.dabs(), dabs(landed..8), "its dabs not landed");
-    assert_eq!(open.pen_down(), PenDown::At(cut), "its own cut");
-    assert_eq!(open.after(), None, "nothing to wait for");
-    resume_and_land(&mut restored, open, &b.edits, &mut map);
-    crash::poll_until_idle(&mut restored);
-    assert_tiles(&mut restored, &map, "every dab of a, then of b");
-    restored.close(true).unwrap();
-    assert_restores_finished(&dir, &map);
+    restored.resume_stroke(open).unwrap();
+    assert!(!restored.store().has_journal_work(), "the file says it all");
+    flush(&mut restored);
+    assert_eq!(batches(&mut restored), written, "nothing written again");
+    restored.close(false).unwrap();
+}
+
+#[test]
+fn a_flush_abandoned_with_a_waiting_stroke_s_own_cut_writes_it_with_the_next() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 178);
+    let b = begin_op(&mut project, waiting);
+    let (_, cut) = project.store().cut_journal().unwrap();
+    assert!(!project.store().has_journal_work(), "in flight");
+    project.store().drop_journal_cut();
+    assert!(!project.flushed(), "due again");
+    flush(&mut project);
+    let named = last_named(&mut project);
+    assert_eq!(cut, vec![now_known(b.op, named)], "the batch dropped");
+    assert_eq!(
+        batches(&mut project),
+        vec![unknown(b.op), now_known(b.op, named)],
+        "written once"
+    );
+    project.close(false).unwrap();
+}
+
+#[test]
+fn a_roll_over_before_or_after_a_waiting_stroke_s_own_cut_is_written_carries_it() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 180);
+    let mut b = begin_op(&mut project, waiting);
+    // The flush that was to write it fails.
+    let whole = |op, cut, placed| {
+        vec![batch_at(op, PenDown::At(cut), 0..placed, 0).with_dab_format(FORMAT)]
+    };
+    let points = fail_and_roll_over(&mut project);
+    flush(&mut project);
+    assert_eq!(
+        batches(&mut project),
+        whole(b.op, points[0], 5),
+        "carried, naming the fresh file's cut, and nothing more due"
+    );
+    assert!(project.flushed(), "nothing due");
+    // The next one fails too, the batch naming its cut written.
+    b.place(&mut project, 1);
+    let again = fail_and_roll_over(&mut project);
+    flush(&mut project);
+    assert_eq!(
+        batches(&mut project),
+        whole(b.op, again[0], 6),
+        "carried again"
+    );
+    assert!(project.flushed(), "nothing due");
+    assert_crash_restores(&dir, project, &b, &mut map, again[0]);
+}
+
+#[test]
+fn a_save_after_a_waiting_stroke_s_own_cut_is_written_leaves_nothing_due() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 182);
+    let mut b = begin_op(&mut project, waiting);
+    flush(&mut project);
+    let cut = last_named(&mut project);
+    assert_eq!(
+        batches(&mut project),
+        vec![unknown(b.op), now_known(b.op, cut)],
+        "its own cut"
+    );
+    b.land(&mut project, &mut map, 5);
+    assert_saved(project.save_as(&dir.path("p.bcrf")));
+    flush(&mut project);
+    assert_eq!(batches(&mut project), Vec::new(), "every dab in the save");
+    assert!(project.flushed(), "nothing due");
+    // A save in the middle of a stroke that landed dabs: no save point holds its surface, ever.
+    b.place(&mut project, 1);
+    flush(&mut project);
+    flush(&mut project);
+    let after_save = batch_at(b.op, PenDown::Unknown, 5..6, 5).with_dab_format(FORMAT);
+    assert_eq!(batches(&mut project), vec![after_save], "once");
+    assert!(project.flushed(), "an unknown that stays is due no batch");
+    assert!(!project.open_stroke_restorable(), "and said so");
+    project.close(false).unwrap();
 }
 
 #[test]

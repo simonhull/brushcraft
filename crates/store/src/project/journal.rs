@@ -176,7 +176,10 @@ impl Project {
     /// Whether a crash now would leave the open stroke restorable from the recovery file, as far as
     /// its pen-down surface goes: true with no stroke open, or with its pen-down surface in a save
     /// point ([`PenDown::Base`] or [`PenDown::At`]) or still to be cut by a flush pending; false
-    /// once it is [`PenDown::Unknown`], which no later flush mends (see [`crate::DabBatch`]).
+    /// once it is [`PenDown::Unknown`]. No later flush mends that for a stroke whose op has begun;
+    /// one still waiting to begin, left unknown by a roll-over, is restorable again once its own
+    /// cut is durable (see [`crate::DabBatch`]). The recovery file says so only with the flush
+    /// after that cut, which [`Project::flushed`] waits for.
     ///
     /// Not every way there is reported: a cut failing as [`Project::begin_stroke`] begins the
     /// stroke is dropped (the stroke begins all the same), and a roll-over that can't carry the
