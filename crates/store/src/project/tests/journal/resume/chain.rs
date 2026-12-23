@@ -7,6 +7,7 @@
 
 use super::roll_over::{crash_now, fail_and_roll_over, landing_with_shapes};
 use super::*;
+use crate::project::tests::journal::pen_down::assert_save_point;
 use crate::tiles::{PenDownPoint, ReservedOp};
 
 /// A stroke begun behind the newest open one: its op reserved, its dabs journalled, none landed.
@@ -69,18 +70,30 @@ pub(super) fn resume_and_land(
     edits: &[Edit],
     map: &mut CorrectionMap,
 ) {
+    let stroke = resume(project, open, edits);
+    land_the_rest(project, stroke, map);
+}
+
+/// Resumes `open`, a stroke a restore found whose dabs are `edits`: it is the open stroke again.
+fn resume(project: &mut Project, open: OpenStroke, edits: &[Edit]) -> Stroke {
     let (op, landed) = (open.op(), open.landed());
     let placed = landed + u32::try_from(open.dabs().len()).unwrap();
     project.resume_stroke(open).unwrap();
     assert_eq!(project.store().current_op(), Some(op), "its op again");
-    project.wait_to_land().unwrap();
-    let mut stroke = Stroke {
+    Stroke {
         op,
         edits: edits.to_vec(),
         placed,
         landed,
-    };
-    stroke.land(project, map, placed - landed);
+    }
+}
+
+/// Waits until `stroke`, the open one, may land, lands every dab of it not landed into `project`
+/// and `map`, and ends it.
+fn land_the_rest(project: &mut Project, mut stroke: Stroke, map: &mut CorrectionMap) {
+    project.wait_to_land().unwrap();
+    let left = stroke.placed - stroke.landed;
+    stroke.land(project, map, left);
     project.end_unrecorded_stroke().unwrap();
 }
 
@@ -326,13 +339,24 @@ fn a_stroke_begun_after_the_one_before_ended_restores_from_its_own_cut() {
 ///
 /// The stroke before it, a, has landed 20 dabs and ended, into `map`; b has placed 5 of its 8.
 /// The fresh file names no save point for the surface b waits on, so its one batch there says it
-/// is unknown. The edits are from `seed`.
+/// is unknown. The edits are from `seed`. A stroke before a moved every vertex b moves, half
+/// as far, so b finds sculpting in each tile it changes.
 fn waiting_through_a_roll_over(
     dir: &TestDir,
     map: &mut CorrectionMap,
     seed: u64,
 ) -> (Project, Behind) {
     let mut project = new_project(dir);
+    let under_b: Vec<Edit> = top_edits(&mesh(), 8, seed + 1)
+        .into_iter()
+        .map(|edit| Edit {
+            c: edit.c * 0.5,
+            ..edit
+        })
+        .collect();
+    project.begin_stroke_and_wait().unwrap();
+    apply_dabs(project.store(), map, &under_b);
+    project.end_unrecorded_stroke().unwrap();
     let mut a = begin_on_top(&mut project, 20, seed);
     a.place(&mut project, 20);
     let mut b = Behind::begin(&mut project, 8, seed + 1);
@@ -374,26 +398,64 @@ fn last_named(project: &mut Project) -> u64 {
     cut
 }
 
+/// The surface a stroke found as it began, as the live project had it.
+struct Found {
+    /// The save point its batches name.
+    cut: u64,
+    /// The dabs landed before it.
+    map: CorrectionMap,
+    /// The live pen-down shape of each tile its landed dabs changed.
+    shapes: BTreeMap<TileKey, PenDownShape>,
+}
+
+impl Found {
+    /// The surface of a stroke that has landed nothing, begun on the dabs of `map`, its batches
+    /// naming the save point at `cut`.
+    fn untouched(cut: u64, map: &CorrectionMap) -> Self {
+        Self {
+            cut,
+            map: map.clone(),
+            shapes: BTreeMap::new(),
+        }
+    }
+}
+
 /// Crashes `project` and asserts that a restore offers its one open stroke, `b`, whole.
 ///
-/// Its batches name the save point at `cut`, and `map` holds the dabs landed. The rest must land
-/// where the live project would have put them.
+/// The save point its batches name must hold `found`, the surface it found, and its pen-down
+/// shapes be the live ones. `map` holds the dabs landed, and the rest must land where the live
+/// project would have put them.
 fn assert_crash_restores(
     dir: &TestDir,
     project: Project,
     b: &Stroke,
     map: &mut CorrectionMap,
-    cut: u64,
+    found: &Found,
 ) {
+    let recovery = project.recovery_path().unwrap().to_path_buf();
     crash_now(project);
+    assert_save_point(&recovery, found.cut, &found.map, "the surface b found");
     let mut restored = restore(dir);
     assert_tiles(&mut restored, map, "a, and b's dabs landed");
     let [open]: [OpenStroke; 1] = usable(restored.take_open_strokes()).try_into().unwrap();
     assert_eq!((open.op(), open.landed()), (b.op, b.landed), "b alone");
     assert_eq!(open.dabs(), dabs(b.landed..b.placed), "its dabs not landed");
-    assert_eq!(open.pen_down(), PenDown::At(cut), "its own cut");
+    assert_eq!(open.pen_down(), PenDown::At(found.cut), "its own cut");
     assert_eq!(open.after(), None, "nothing to wait for");
-    resume_and_land(&mut restored, open, &b.edits, map);
+    let changed = keys_of(&mesh(), &b.edits[..b.landed as usize]);
+    let keys: BTreeSet<TileKey> = open.pen_down_keys().copied().collect();
+    assert_eq!(keys, changed, "the tiles its landed dabs changed");
+    let resumed = resume(&mut restored, open, &b.edits);
+    for key in &changed {
+        let live = found.shapes.get(key);
+        assert!(live.is_some(), "{key:?}: a live shape to compare");
+        assert_eq!(
+            restored.store().pen_down_shape(key),
+            live,
+            "{key:?}: the live shape, bit for bit"
+        );
+    }
+    land_the_rest(&mut restored, resumed, map);
     crash::poll_until_idle(&mut restored);
     assert_tiles(&mut restored, map, "every dab of a, then of b");
     restored.close(true).unwrap();
@@ -417,10 +479,25 @@ fn assert_waiting_stroke_survives_a_roll_over(seed: u64, landed: u32) {
         vec![unknown(b.op), own_cut],
         "unknown, then its own cut"
     );
+    let mut found = Found::untouched(cut, &map);
+    let to_change: Vec<TileKey> = keys_of(&mesh(), &b.edits[..landed as usize])
+        .into_iter()
+        .collect();
+    assert!(
+        to_change
+            .iter()
+            .all(|key| project.store().working().contains(key)),
+        "it changes tiles sculpted before it"
+    );
+    project.store().keep_pen_down(&to_change).unwrap();
+    let shapes = to_change
+        .iter()
+        .map(|key| (*key, project.store().pen_down_shape(key).unwrap().clone()));
+    found.shapes = shapes.collect();
     b.land(&mut project, &mut map, landed);
     flush(&mut project);
     assert!(project.open_stroke_restorable(), "the app is told it is");
-    assert_crash_restores(&dir, project, &b, &mut map, cut);
+    assert_crash_restores(&dir, project, &b, &mut map, &found);
 }
 
 #[test]
@@ -438,7 +515,8 @@ fn a_waiting_stroke_whole_before_the_roll_over_is_restorable_once_its_op_begins(
     let Some(PenDownPoint::Known(PenDown::At(cut))) = settled else {
         panic!("its own cut is durable: {settled:?}");
     };
-    assert_crash_restores(&dir, project, &b, &mut map, cut);
+    let found = Found::untouched(cut, &map);
+    assert_crash_restores(&dir, project, &b, &mut map, &found);
 }
 
 /// The batch of no dabs that says stroke `op`'s surface, unknown until then ([`unknown`]), is the
@@ -492,13 +570,101 @@ fn assert_own_cut_flushes_by_itself(seed: u64, unflushed: u32) {
         points,
         "no flush since"
     );
-    assert_crash_restores(&dir, project, &b, &mut map, cut);
+    let found = Found::untouched(cut, &map);
+    assert_crash_restores(&dir, project, &b, &mut map, &found);
 }
 
 #[test]
 fn a_waiting_stroke_s_own_cut_is_flushed_once_with_no_dab_placed_or_landed_since() {
     assert_own_cut_flushes_by_itself(174, 0);
     assert_own_cut_flushes_by_itself(176, 2);
+}
+
+/// Asserts that a crash once a waiting stroke's own cut is durable, but not yet the batch naming
+/// it, restores the tiles alone. The arguments are as for [`assert_own_cut_flushes_by_itself`].
+fn assert_unnamed_cut_restores_the_tiles_alone(seed: u64, unflushed: u32) {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, mut waiting) = waiting_through_a_roll_over(&dir, &mut map, seed);
+    waiting.place(&mut project, unflushed);
+    let b = begin_op(&mut project, waiting);
+    crash::poll_until_idle(&mut project);
+    let settled = project.store().open_pen_down();
+    assert!(
+        matches!(settled, Some(PenDownPoint::Known(PenDown::At(_)))),
+        "its own cut is durable: {settled:?}"
+    );
+    let written = batches(&mut project);
+    assert!(
+        written
+            .iter()
+            .all(|batch| batch.op() == b.op && batch.pen_down() == PenDown::Unknown),
+        "no batch names it: {written:?}"
+    );
+    assert!(!project.flushed(), "so the app isn't told it is safe");
+    crash_now(project);
+    assert_tiles_alone(restore(&dir), &map, &JournalUnusable::PenDownUnknown);
+}
+
+#[test]
+fn a_crash_before_a_waiting_stroke_s_own_cut_is_named_restores_the_tiles_alone() {
+    assert_unnamed_cut_restores_the_tiles_alone(186, 0);
+    assert_unnamed_cut_restores_the_tiles_alone(188, 2);
+}
+
+#[test]
+fn a_stroke_behind_one_a_roll_over_left_unknown_restores_and_lands_after_it() {
+    let dir = TestDir::new();
+    let mut map = CorrectionMap::new();
+    let (mut project, waiting) = waiting_through_a_roll_over(&dir, &mut map, 190);
+    let mut c = Behind::begin(&mut project, 4, 192);
+    c.place(&mut project, 3);
+    // Both wait through a second roll-over: c names b still, whose surface is unknown again.
+    fail_and_roll_over(&mut project);
+    flush(&mut project);
+    let (b_op, c_op) = (waiting.op(), c.op());
+    let c_batch = batch_at(c_op, PenDown::After(b_op), 0..3, 0).with_dab_format(FORMAT);
+    assert_eq!(
+        batches(&mut project),
+        vec![unknown(b_op), c_batch.clone()],
+        "both written again"
+    );
+    let mut b = begin_op(&mut project, waiting);
+    flush(&mut project);
+    let cut = last_named(&mut project);
+    assert_eq!(
+        batches(&mut project),
+        vec![unknown(b_op), c_batch, now_known(b_op, cut)],
+        "b's own cut, and nothing more of c"
+    );
+    let a_left = map.clone();
+    b.land(&mut project, &mut map, 2);
+    flush(&mut project);
+    assert!(
+        project.open_stroke_restorable() && project.flushed(),
+        "safe"
+    );
+    let recovery = project.recovery_path().unwrap().to_path_buf();
+    crash_now(project);
+    let c_edits = c.crashed();
+    assert_save_point(&recovery, cut, &a_left, "the surface b found");
+
+    let mut restored = restore(&dir);
+    assert_tiles(&mut restored, &map, "a, and b's 2 dabs landed");
+    let [first, second]: [OpenStroke; 2] = usable(restored.take_open_strokes()).try_into().unwrap();
+    assert_eq!((first.op(), first.landed()), (b_op, 2), "b first");
+    assert_eq!(first.dabs(), dabs(2..5), "b's dabs not landed");
+    assert_eq!(first.pen_down(), PenDown::At(cut), "b's own cut");
+    assert_eq!((second.op(), second.landed()), (c_op, 0), "then c");
+    assert_eq!(second.dabs(), dabs(0..3), "c's dabs");
+    assert_eq!(second.after(), Some(b_op), "c waits for b");
+    resume_and_land(&mut restored, first, &b.edits, &mut map);
+    assert_tiles(&mut restored, &map, "the surface b leaves c");
+    resume_and_land(&mut restored, second, &c_edits, &mut map);
+    crash::poll_until_idle(&mut restored);
+    assert_tiles(&mut restored, &map, "every dab of a, of b, then of c");
+    restored.close(true).unwrap();
+    assert_restores_finished(&dir, &map);
 }
 
 #[test]
@@ -568,7 +734,8 @@ fn a_roll_over_before_or_after_a_waiting_stroke_s_own_cut_is_written_carries_it(
         "carried again"
     );
     assert!(project.flushed(), "nothing due");
-    assert_crash_restores(&dir, project, &b, &mut map, again[0]);
+    let found = Found::untouched(again[0], &map);
+    assert_crash_restores(&dir, project, &b, &mut map, &found);
 }
 
 #[test]

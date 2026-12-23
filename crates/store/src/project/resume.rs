@@ -32,10 +32,11 @@
 //!
 //! # Chains
 //!
-//! The open strokes form **chains**: a stroke whose batches name a surface of its own (a save
-//! point, or unknown: its own cut was taken) starts one, and every stroke begun behind it names
-//! the one just before it ([`PenDown::After`]). Only the last chain can be live: a stroke begins
-//! its own cut only once every stroke before it has ended, so an open stroke before the last
+//! The open strokes form **chains**: a stroke whose last batch names a surface of its own (a save
+//! point, or unknown) starts one, and every stroke begun behind it names the one just before it
+//! ([`PenDown::After`]). Only the last chain can be live: a stroke names a surface of its own only
+//! once every stroke before it has ended, as its own cut is taken only then, and as a roll-over
+//! leaves a stroke still waiting for its cut unknown only then. So an open stroke before the last
 //! chain's start is one left open by an earlier session (unusable then, never closed in the
 //! file, or a crash before its closing batch) and has ended ([`JournalUnusable::Ended`]); it
 //! never makes a later stroke unusable. A stroke naming one the scan found closed starts a chain

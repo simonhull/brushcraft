@@ -835,8 +835,9 @@ impl TileStore {
 
     /// Whether a restore could go on with the open strokes, as far as their pen-down surfaces
     /// go: true with no stroke open, or with each one's pen-down in a save point, after the
-    /// stroke before it or still to settle; false once one is unknown, which it stays (see
-    /// [`crate::Project::open_stroke_restorable`]).
+    /// stroke before it or still to settle; false while one is unknown. A stroke whose op has begun
+    /// stays unknown once its pen-down has settled so; one a roll-over left unknown as it waited
+    /// is known again once its own cut settles (see [`crate::Project::open_stroke_restorable`]).
     pub(crate) fn open_stroke_restorable(&self) -> bool {
         self.journals
             .open
