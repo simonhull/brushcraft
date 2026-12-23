@@ -4,6 +4,7 @@ use std::path::Path;
 
 use geom::{Channel, FaceId, LayerId, Level, Vec3};
 
+use super::calls::{Call, Kind, fail, made};
 use super::format::{ENTRY_LEN, parse_index_payload};
 use super::*;
 use crate::bounds;
@@ -161,7 +162,10 @@ fn a_full_index_its_derived_maps_disagree_with_is_refused_before_it_is_written()
         "{refused:?}"
     );
     assert_eq!(f.save_points().unwrap(), points, "no Index written");
-    // The next save derives right, and is the full Index.
+    // Cut back as after any failed save, the next one derives right, and is the full Index.
+    f.discard_unsaved().unwrap();
+    f.write_displacement(key(2, 0), op(100), &tile(0.125))
+        .unwrap();
     let at = f.save().unwrap();
     assert_eq!(f.deltas, 0, "a full Index");
     let base = f.base().unwrap();
@@ -1374,21 +1378,289 @@ fn a_header_upgraded_since_the_save_point_is_upgraded_again() {
     );
 }
 
-/// An open for writing trusts the save point it finds only once it is synced; one that never writes
-/// doesn't sync.
+/// A write of the bytes in `at`, made.
+fn wrote(at: std::ops::Range<u64>) -> (Call, bool) {
+    let len = at.end - at.start;
+    (Call::Write { at: at.start, len }, true)
+}
+
+/// A sync, made.
+const SYNCED: (Call, bool) = (Call::Sync, true);
+/// A sync that failed.
+const UNSYNCED: (Call, bool) = (Call::Sync, false);
+
+/// A save syncs the records before the Index that names them, and the Index before it returns.
+#[test]
+fn a_save_syncs_its_records_then_its_index() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut ends = Vec::new();
+    let calls = made(&path, || {
+        let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+        ends.push(f.len());
+        for seq in 1..=2 {
+            f.write_displacement(key(1, 0), op(seq), &tile(1.0))
+                .unwrap();
+            ends.push(f.len());
+            f.save().unwrap();
+            ends.push(f.len());
+        }
+    });
+    let [leading, first, saved, second, end] = ends[..] else {
+        panic!("{ends:?}");
+    };
+    assert_eq!(
+        calls,
+        [
+            wrote(0..leading),
+            SYNCED,
+            wrote(leading..first),
+            SYNCED,
+            wrote(first..saved),
+            SYNCED,
+            wrote(saved..second),
+            SYNCED,
+            wrote(second..end),
+            SYNCED,
+        ]
+    );
+}
+
+/// The writer thread's syncs are the file's.
+#[test]
+fn a_syncer_syncs_the_file() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    let calls = made(&path, || f.syncer().sync_data().unwrap());
+    assert_eq!(calls, [SYNCED]);
+}
+
+/// The cut is on disk before anything is written over what it took off.
+#[test]
+fn a_cut_is_synced_before_the_next_record() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.save().unwrap();
+    let saved = f.len();
+    f.write_displacement(key(2, 0), op(2), &tile(2.0)).unwrap();
+    let calls = made(&path, || {
+        f.discard_unsaved().unwrap();
+        f.write_displacement(key(2, 0), op(2), &tile(2.0)).unwrap();
+    });
+    let cut = (Call::SetLen(saved), true);
+    assert_eq!(calls, [cut, SYNCED, wrote(saved..f.len())]);
+}
+
+/// A cut that shortened the file and wasn't synced is still to be made: all of it is made again.
+#[test]
+fn a_cut_whose_sync_fails_is_made_again() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.save().unwrap();
+    let saved = f.len();
+    let cut = (Call::SetLen(saved), true);
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    fail(&f.file, Kind::Sync, 0, None);
+    let failed = made(&path, || {
+        assert!(matches!(f.discard_unsaved(), Err(FileError::Io(_))));
+    });
+    assert_eq!(failed, [cut, UNSYNCED]);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), saved, "cut");
+    assert!(f.doubtful, "but not known to be on disk");
+    let retried = made(&path, || {
+        f.retry_discard().unwrap();
+        f.retry_discard().unwrap();
+    });
+    assert_eq!(retried, [cut, SYNCED], "once");
+}
+
+/// A failed save leaves the file taking no record, of any kind, until it is cut back.
+#[test]
+fn a_failed_save_leaves_the_file_in_doubt() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    for sync in [SaveSync::Records, SaveSync::Index] {
+        drop(std::fs::remove_file(&path));
+        let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+        f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+        f.fail_next_sync(sync, Pages::Cached);
+        f.save().unwrap_err();
+        assert!(f.doubtful, "{sync:?}");
+        f.retry_discard().unwrap();
+        assert!(!f.doubtful, "{sync:?}");
+        f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+        f.save().unwrap();
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "still to be cut back")]
+fn a_record_written_to_a_file_in_doubt_is_a_bug() {
+    let dir = TestDir::new();
+    let mut f = ProjectFile::create(&dir.path("p.bcrf"), meta(), mesh()).unwrap();
+    f.fail_next_sync(SaveSync::Index, Pages::Cached);
+    f.save().unwrap_err();
+    drop(f.write_bounds_many([(key(1, 0), None)], Stamp::ZERO));
+}
+
+/// Makes the next sync of the file at `path` that `pass` others come before fail.
+fn fail_sync_at(path: &Path, pass: u32) {
+    fail(&File::open(path).unwrap(), Kind::Sync, pass, None);
+}
+
+/// An open for writing syncs the save point it finds, the cut of a torn tail with it; one that
+/// never writes syncs nothing.
 #[test]
 fn a_writable_open_syncs_the_save_point_it_loads() {
     let dir = TestDir::new();
     let path = dir.path("p.bcrf");
     let good = saved_three_times(&path);
     let first = ProjectFile::open(&path).unwrap().save_points().unwrap()[0];
-    fail_next_open_sync();
-    drop(ProjectFile::inspect(&path).unwrap());
-    drop(ProjectFile::open_at(&path, first).unwrap());
+    let calls = made(&path, || {
+        drop(ProjectFile::inspect(&path).unwrap());
+        drop(ProjectFile::open_at(&path, first).unwrap());
+    });
+    assert_eq!(calls, [], "read-only");
+    let clean = made(&path, || drop(ProjectFile::open(&path).unwrap()));
+    assert_eq!(clean, [SYNCED]);
+    std::fs::write(&path, [good.as_slice(), b"torn"].concat()).unwrap();
+    let torn = made(&path, || drop(ProjectFile::open(&path).unwrap()));
+    let end = good.len() as u64;
+    assert_eq!(torn, [(Call::SetLen(end), true), SYNCED], "a torn tail");
+}
+
+/// Asserts that opening the file at `path`, its first sync failing, writes its header and all of
+/// `mended` again, the same bytes, then syncs once more, and opens as ever.
+fn assert_mended(path: &Path, mended: std::ops::Range<u64>) {
+    let want = state_of(&ProjectFile::open(path).unwrap());
+    let good = std::fs::read(path).unwrap();
+    fail_sync_at(path, 0);
+    let calls = made(path, || {
+        assert_eq!(state_of(&ProjectFile::open(path).unwrap()), want);
+    });
+    assert_eq!(std::fs::read(path).unwrap(), good, "the same bytes");
+    let [UNSYNCED, header, records @ .., SYNCED] = calls.as_slice() else {
+        panic!("a failed sync, writes, and a sync: {calls:?}");
+    };
+    assert_eq!(*header, wrote(0..HEADER_LEN as u64));
+    let mut at = mended.start;
+    for call in records {
+        let &(Call::Write { at: from, len }, true) = call else {
+            panic!("only writes: {calls:?}");
+        };
+        assert_eq!(from, at, "one after another");
+        assert!(len <= MEND_PIECE, "in pieces");
+        at += len;
+    }
+    assert_eq!(at, mended.end, "as far as the last save point's end");
+}
+
+/// A writable open whose sync fails writes again what may not be on disk: everything after the save
+/// point before the last, whatever its kind and length.
+#[test]
+fn an_open_whose_sync_fails_writes_the_last_save_again() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    let leading = f.len();
+    drop(f);
+    assert_mended(&path, HEADER_LEN as u64..leading);
+
+    f = ProjectFile::open(&path).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.save().unwrap();
+    let first = f.len();
+    drop(f);
+    assert_mended(&path, leading..first);
+
+    f = ProjectFile::open(&path).unwrap();
+    f.write_displacement(key(2, 0), op(2), &tile(2.0)).unwrap();
+    f.append_strokes(&[frame_stroke(&wobbly(op(2), 5, 2)).unwrap()])
+        .unwrap();
+    let long = vec![7; usize::try_from(2 * MEND_PIECE).unwrap() + 5];
+    f.append_raw(KIND_TILE, &long).unwrap();
+    f.save().unwrap();
+    let second = f.len();
+    drop(f);
+    assert_mended(&path, first..second);
+}
+
+/// A recovery file's last save point, written with a record past its cut before it, is mended the
+/// same way.
+#[test]
+fn an_open_whose_sync_fails_mends_a_flush_cut_short() {
+    let dir = TestDir::new();
+    let path = dir.path("r.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    f.save().unwrap();
+    let first = f.len();
+    let at = Stamp::ZERO;
+    f.write_displacement_stamped(key(1, 0), op(2), at, &tile(2.0))
+        .unwrap();
+    f.open_cut(at);
+    f.write_displacement_stamped(key(1, 0), op(3), at.next(), &tile(3.0))
+        .unwrap();
+    f.write_save_point().unwrap();
+    let end = f.len();
+    drop(f);
+    assert_mended(&path, first..end);
+}
+
+/// Bytes that don't read back as they were written are never made to look saved: the open fails.
+/// What the save point before the last holds isn't read at all.
+#[test]
+fn an_open_whose_sync_fails_refuses_a_record_that_does_not_verify() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let mut f = ProjectFile::create(&path, meta(), mesh()).unwrap();
+    f.write_displacement(key(1, 0), op(1), &tile(1.0)).unwrap();
+    let older = f.locate(&key(1, 0)).unwrap();
+    f.save().unwrap();
+    f.write_displacement(key(2, 0), op(2), &tile(2.0)).unwrap();
+    let newer = f.locate(&key(2, 0)).unwrap();
+    f.save().unwrap();
+    drop(f);
+    fixture::damage(&path, older);
+    fail_sync_at(&path, 0);
+    let mended = made(&path, || drop(ProjectFile::open(&path).unwrap()));
+    let [UNSYNCED, _, wrote_first, .., SYNCED] = mended.as_slice() else {
+        panic!("mended: {mended:?}");
+    };
     assert!(
-        matches!(ProjectFile::open(&path), Err(FileError::Io(_))),
-        "its sync fails"
+        matches!(wrote_first.0, Call::Write { at, .. } if at == newer.offset),
+        "from the last save's first record: {wrote_first:?}"
     );
-    assert_eq!(std::fs::read(&path).unwrap(), good, "left as it was");
-    drop(ProjectFile::open(&path).unwrap());
+    fixture::damage(&path, newer);
+    drop(ProjectFile::open(&path).expect("its sync works: found when read"));
+    fail_sync_at(&path, 0);
+    let bad = std::fs::read(&path).unwrap();
+    let calls = made(&path, || {
+        let opened = ProjectFile::open(&path).map(drop);
+        assert!(
+            matches!(opened, Err(FileError::Damaged { offset }) if offset == newer.offset),
+            "{opened:?}"
+        );
+    });
+    assert_eq!(calls, [UNSYNCED, wrote(0..HEADER_LEN as u64)]);
+    assert_eq!(std::fs::read(&path).unwrap(), bad, "left as it was");
+}
+
+#[test]
+fn an_open_whose_second_sync_fails_too_fails() {
+    let dir = TestDir::new();
+    let path = dir.path("p.bcrf");
+    let good = saved_three_times(&path);
+    fail_sync_at(&path, 0);
+    fail_sync_at(&path, 0);
+    let calls = made(&path, || {
+        assert!(matches!(ProjectFile::open(&path), Err(FileError::Io(_))));
+    });
+    assert_eq!(calls.iter().filter(|&&call| call == UNSYNCED).count(), 2);
+    assert_eq!(std::fs::read(&path).unwrap(), good, "the same bytes");
 }

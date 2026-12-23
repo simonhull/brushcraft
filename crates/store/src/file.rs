@@ -7,9 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
-use std::fs::File;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
 use std::path::Path;
@@ -22,13 +20,11 @@ use self::bounds_io::{bounds_record, read_bounds_at};
 #[cfg(test)]
 use self::format::Work;
 #[cfg(test)]
-use self::format::read_head;
-#[cfg(test)]
 use self::format::take_work;
 use self::format::{
     Coverage, FULL_EVERY, Index, Search, TileRecord, Version, chain_from, check_header, find_index,
-    index_payload, leading_bytes, load_chain, mesh_record, read_exact, read_index, read_leading,
-    read_save_point, scan_heads, tile_payload, tile_record, upgrade_header,
+    index_payload, leading_bytes, load_chain, mesh_record, read_exact, read_head, read_index,
+    read_leading, read_save_point, scan_heads, tile_payload, tile_record, upgrade_header,
 };
 use self::journal_io::batch_locs;
 use self::lock::{Access, Lock, LockedFile, open_locked, open_readable, open_writable};
@@ -37,8 +33,9 @@ use self::stroke_io::{read_stroke_at, stroke_locs};
 use crate::OpId;
 use crate::bounds::bounds_payload;
 use crate::codec::{CodecError, compress, decompress, encode_displacement};
+use crate::crc::Crc32;
 use crate::meta::{Meta, SavePoint};
-use crate::record::{Head, KIND_BOUNDS, KIND_INDEX, KIND_TILE, frame, verify};
+use crate::record::{Head, KIND_BOUNDS, KIND_INDEX, KIND_TILE, TAIL, frame, verify};
 use crate::shared_map::SharedMap;
 use crate::slot::CorrectionSlot;
 use crate::stamp::Stamp;
@@ -62,7 +59,6 @@ pub use compact::{compact, compact_in_place};
 pub(crate) use display_io::version_2_record;
 pub(crate) use display_io::{FramedDisplay, display_record, frame_display_on, unknown_display_len};
 pub use error::FileError;
-#[cfg(any(feature = "fuzzing", test))]
 pub(crate) use format::HEADER_LEN;
 pub use format::{MAX_MESH_RAW, MAX_RAW};
 pub(crate) use journal_io::frame_batch;
@@ -78,6 +74,9 @@ pub(crate) const SHARED_MODE: u32 = 0o666;
 /// The mode recovery, scratch and temporary files are created with: only the user may read or
 /// write them, whatever the umask, as they hold the user's unsaved work.
 pub(crate) const PRIVATE_MODE: u32 = 0o600;
+/// The most bytes [`ProjectFile::mend`] holds of a record at once.
+const MEND_PIECE: u64 = 1 << 20;
+
 /// A tile record's contents, decompressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileBytes {
@@ -348,9 +347,10 @@ pub struct ProjectFile {
     /// at one of its save points ([`ProjectFile::open_at`]), which is never written, its
     /// length.
     saved_end: u64,
-    /// Whether the file is still to be cut back to its last save point: a save or an append
-    /// failed, and so has every cut since (see [`ProjectFile::discard_unsaved`]). Nothing may be
-    /// appended meanwhile.
+    /// Whether the file is still to be cut back to its last save point: a
+    /// [`ProjectFile::save`] failed, or the owner began a cut for a failure of its own, and none
+    /// has succeeded since (see [`ProjectFile::discard_unsaved`]). Nothing may be appended
+    /// meanwhile ([`ProjectFile::append_bytes`]).
     doubtful: bool,
     /// Each live tile's and bounds' latest record, saved or not: what reads find.
     ///
@@ -403,17 +403,220 @@ pub struct ProjectFile {
     /// for tests of a save, or a flush, made again.
     #[cfg(test)]
     fail_next_save: bool,
-    /// Makes this sync of the next [`ProjectFile::save`] fail, and says what becomes of the pages
-    /// it was to write (see [`ProjectFile::fail_next_sync`]).
-    #[cfg(test)]
-    fail_next_sync: Option<(SaveSync, Pages)>,
-    /// How many of the next cuts [`ProjectFile::discard_unsaved`] makes fail, before they change
-    /// the file.
-    #[cfg(test)]
-    fail_cuts: u32,
-    /// How many of the next [`ProjectFile::append_record`]s fail halfway through their record.
-    #[cfg(test)]
-    fail_appends: u32,
+}
+
+/// The calls that change a file or make it durable, each through a method here that shadows
+/// [`File`]'s, so that a test can see which are made, and in what order, and make one fail (see
+/// [`calls`]). (The two bytes [`upgrade_header`] writes aren't among them.)
+impl LockedFile {
+    /// Writes all of `bytes` at byte `at`, as [`FileExt::write_all_at`] does.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the write.
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        let write = |file: &File| file.write_all_at(bytes, at);
+        #[cfg(test)]
+        let len = bytes.len() as u64;
+        #[cfg(test)]
+        let write = |file: &File| calls::make(file, calls::Call::Write { at, len }, write);
+        write(self)
+    }
+
+    /// Cuts the file to `len` bytes, or extends it with zeros, as [`File::set_len`] does.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the call.
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let set = |file: &File| file.set_len(len);
+        #[cfg(test)]
+        let set = |file: &File| calls::make(file, calls::Call::SetLen(len), set);
+        set(self)
+    }
+
+    /// Makes the file's data, and the length that reaches it, durable, as [`File::sync_data`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the sync.
+    fn sync_data(&self) -> io::Result<()> {
+        let sync = File::sync_data;
+        #[cfg(test)]
+        let sync = |file: &File| calls::make(file, calls::Call::Sync, sync);
+        sync(self)
+    }
+
+    /// Makes the file's data and metadata durable, as [`File::sync_all`] does.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the sync.
+    fn sync_all(&self) -> io::Result<()> {
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = |file: &File| calls::make(file, calls::Call::Sync, sync);
+        sync(self)
+    }
+}
+
+/// The calls made on files by this thread, for tests: a log of them in order, and faults to make
+/// some fail. Each is made for real first, or a fault leaves the file as such a failure would.
+#[cfg(test)]
+#[expect(clippy::missing_panics_doc, reason = "tests panic to fail")]
+pub(crate) mod calls {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::path::Path;
+
+    /// A call that changes a file, or makes it durable.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Call {
+        /// A write of `len` bytes at `at`.
+        Write {
+            /// The first byte written.
+            at: u64,
+            /// How many are.
+            len: u64,
+        },
+        /// The length set.
+        SetLen(u64),
+        /// A sync, of the data or of everything.
+        Sync,
+    }
+
+    /// Which call a fault fails.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Kind {
+        /// A write: half its bytes land.
+        Write,
+        /// A change of length: it isn't made.
+        SetLen,
+        /// A sync.
+        Sync,
+    }
+
+    impl Call {
+        /// Its kind.
+        const fn kind(self) -> Kind {
+            match self {
+                Self::Write { .. } => Kind::Write,
+                Self::SetLen(_) => Kind::SetLen,
+                Self::Sync => Kind::Sync,
+            }
+        }
+    }
+
+    /// A file, by device and inode.
+    type Id = (u64, u64);
+
+    /// A call to fail.
+    #[derive(Debug)]
+    struct Fault {
+        /// The file.
+        file: Id,
+        /// The kind of call.
+        kind: Kind,
+        /// How many such calls succeed first.
+        pass: u32,
+        /// From where the file reads as zeros afterwards: pages a failed sync lost.
+        lose_from: Option<u64>,
+    }
+
+    thread_local! {
+        /// The calls made, and whether each succeeded, while [`made`] runs.
+        static LOG: RefCell<Option<Vec<(Id, Call, bool)>>> = const { RefCell::new(None) };
+        /// The faults still to come: of those for a call, the first counts it.
+        static FAULTS: RefCell<Vec<Fault>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// `file`'s identity.
+    fn id(file: &File) -> Id {
+        let held = file.metadata().unwrap();
+        (held.dev(), held.ino())
+    }
+
+    /// Makes the call of `kind` on `file` after the next `pass` fail; with `lose_from`, everything
+    /// from there on reads as zeros afterwards.
+    pub(crate) fn fail(file: &File, kind: Kind, pass: u32, lose_from: Option<u64>) {
+        let fault = Fault {
+            file: id(file),
+            kind,
+            pass,
+            lose_from,
+        };
+        FAULTS.with_borrow_mut(|faults| faults.push(fault));
+    }
+
+    /// The calls `run` makes on this thread on the file then at `path`, in order, each with whether
+    /// it succeeded.
+    pub(crate) fn made(path: &Path, run: impl FnOnce()) -> Vec<(Call, bool)> {
+        LOG.set(Some(Vec::new()));
+        run();
+        let log = LOG.take().unwrap();
+        let file = id(&File::open(path).unwrap());
+        log.into_iter()
+            .filter(|(on, ..)| *on == file)
+            .map(|(_, call, succeeded)| (call, succeeded))
+            .collect()
+    }
+
+    /// The fault that fails a call of `kind` on `file` now, if one does; one that lets it pass
+    /// counts it.
+    fn due(file: Id, kind: Kind) -> Option<Fault> {
+        FAULTS.with_borrow_mut(|faults| {
+            let at = faults
+                .iter()
+                .position(|fault| fault.file == file && fault.kind == kind)?;
+            if faults[at].pass == 0 {
+                return Some(faults.remove(at));
+            }
+            faults[at].pass -= 1;
+            None
+        })
+    }
+
+    /// Makes `call` on `file` with `real`, or fails it as a fault asks, and logs it.
+    ///
+    /// # Errors
+    ///
+    /// `real`'s, or the fault's.
+    pub(super) fn make(
+        file: &File,
+        call: Call,
+        real: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let on = id(file);
+        let done = match due(on, call.kind()) {
+            None => real(file),
+            Some(fault) => {
+                match call {
+                    Call::Write { at, len } => {
+                        real(file)?;
+                        file.set_len(at + len / 2)?;
+                    }
+                    Call::SetLen(_) => {}
+                    Call::Sync => {
+                        if let Some(from) = fault.lose_from {
+                            let lost = usize::try_from(file.metadata()?.len() - from)
+                                .map_err(io::Error::other)?;
+                            file.write_all_at(&vec![0; lost], from)?;
+                        }
+                    }
+                }
+                Err(io::Error::other("a call failing, for the test"))
+            }
+        };
+        LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push((on, call, done.is_ok()));
+            }
+        });
+        done
+    }
 }
 
 /// One of the two syncs of a [`ProjectFile::save`], for a test to fail.
@@ -434,19 +637,6 @@ pub(crate) enum Pages {
     Cached,
     /// They are gone at once, and read as zeros.
     Lost,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test hook: makes the next sync of a writable open on this thread fail (see
-    /// [`fail_next_open_sync`]).
-    static FAIL_OPEN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Test hook: makes the next writable open on this thread fail to sync the file it opened.
-#[cfg(test)]
-pub(crate) fn fail_next_open_sync() {
-    FAIL_OPEN_SYNC.set(true);
 }
 
 /// A save point in the making: the state of the file as of a write of the store (the cut),
@@ -633,12 +823,6 @@ impl ProjectFile {
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
-            #[cfg(test)]
-            fail_next_sync: None,
-            #[cfg(test)]
-            fail_cuts: 0,
-            #[cfg(test)]
-            fail_appends: 0,
         })
     }
 
@@ -654,10 +838,14 @@ impl ProjectFile {
     ///
     /// **It is synced before it is trusted.** A process killed between writing an Index and syncing
     /// it leaves a save point that reads back whole from the page cache and isn't on disk, and one
-    /// appended after it would then rest on a hole. So an open for writing syncs the file, and
-    /// fails if that fails. The kernel reports a failed write-back once: a failure an earlier
-    /// open or process was told of isn't seen here, which is why a failed save cuts the file
-    /// back itself (see `ProjectFile::discard_unsaved`).
+    /// appended after it would then rest on a hole. So an open for writing syncs the file.
+    ///
+    /// If that sync fails, the open doesn't: the kernel reports a failed write-back once, so
+    /// another open right after it would trust the save point unwarned. Instead what may not be on
+    /// disk is written again from what the file reads back, each record's checksum checked, and
+    /// synced again (see `ProjectFile::mend`); only if that fails does the open. An open after
+    /// that one, or after a process that was told of a failure and never cut the file back, can't
+    /// tell: which is why a failed save cuts it back itself (see `ProjectFile::discard_unsaved`).
     ///
     /// The file must begin with its `Meta` and `Mesh` records, whose mesh must match the meta's
     /// hash. They are checked before anything else: damage there fails the open and leaves the
@@ -765,12 +953,6 @@ impl ProjectFile {
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
-            #[cfg(test)]
-            fail_next_sync: None,
-            #[cfg(test)]
-            fail_cuts: 0,
-            #[cfg(test)]
-            fail_appends: 0,
         };
         let tail = this.load_base(&heads, len)?;
         if this.end < len {
@@ -790,14 +972,93 @@ impl ProjectFile {
             }
         }
         if repair == Repair::Truncate {
-            #[cfg(test)]
-            if FAIL_OPEN_SYNC.take() {
-                return Err(io::Error::other("an open's sync failing, for the test").into());
-            }
             // The save point, and the cut if there was one.
-            this.file.sync_all()?;
+            if this.file.sync_all().is_err() {
+                this.mend(leading.end)?;
+            }
         }
         Ok(this)
+    }
+
+    /// Writes again everything that may not be on disk after a sync of a file just opened failed,
+    /// from what it reads back, and syncs it: the header, and each record after the save point
+    /// before the last one, as far as the last one's Index. `leading_end` is where the leading
+    /// records end.
+    ///
+    /// The failed sync may have dropped any page not yet on disk, and left it marked as written, so
+    /// that no later sync writes it; writing the same bytes to the same places marks it again. What
+    /// precedes the save point before the last is on disk already: an Index is written only once
+    /// the save point before it is durable, by a save ([`ProjectFile::save`]), and by a recovery
+    /// writer, which has one flush in flight at a time (see [`crate::recovery`]). With one save
+    /// point, that is the leading records, durable before the file is handed out; with none, the
+    /// process may have been killed creating the file, and they are written again too.
+    ///
+    /// Bytes that don't read back as written mustn't be made to look saved, so a record is
+    /// checked whole before any of it is written, and again as it is. Both go in pieces of
+    /// [`MEND_PIECE`] bytes at most, whatever a record's length.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Damaged`] if a record doesn't match its checksum; [`FileError::Io`],
+    /// including if the second sync fails.
+    fn mend(&self, leading_end: u64) -> Result<(), FileError> {
+        let mut at = match &self.saved {
+            None => HEADER_LEN as u64,
+            Some(saved) => {
+                let damaged = |offset| FileError::Damaged { offset };
+                let last = read_save_point(&self.file, saved.offset, self.end)?
+                    .ok_or_else(|| damaged(saved.offset))?;
+                match last.parent {
+                    None => leading_end,
+                    Some(before) => {
+                        let index = read_head(&self.file, before, saved.offset)?;
+                        before + index.ok_or_else(|| damaged(before))?.total()
+                    }
+                }
+            }
+        };
+        let header = read_exact(&self.file, 0, HEADER_LEN as u64)?;
+        self.file.write_all_at(&header, 0)?;
+        while at < self.end {
+            let damaged = FileError::Damaged { offset: at };
+            let Some(head) = read_head(&self.file, at, self.end)? else {
+                return Err(damaged);
+            };
+            let same = self.read_in_pieces(at, head, |_, _| Ok(()))?
+                && self.read_in_pieces(at, head, |piece, to| self.file.write_all_at(piece, to))?;
+            if !same {
+                return Err(damaged);
+            }
+            at += head.total();
+        }
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Reads the record `head` heads at `at` in pieces of [`MEND_PIECE`] bytes at most, handing
+    /// each to `take` with its offset; whether the record matches its checksum.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of a read, or `take`'s.
+    fn read_in_pieces(
+        &self,
+        at: u64,
+        head: Head,
+        mut take: impl FnMut(&[u8], u64) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let checksum_at = at + head.total() - TAIL as u64;
+        let mut crc = Crc32::new();
+        let mut from = at;
+        while from < checksum_at {
+            let piece = read_exact(&self.file, from, (checksum_at - from).min(MEND_PIECE))?;
+            crc.update(&piece);
+            take(&piece, from)?;
+            from += piece.len() as u64;
+        }
+        let stored = read_exact(&self.file, checksum_at, TAIL as u64)?;
+        take(&stored, checksum_at)?;
+        Ok(stored == crc.finish().to_le_bytes())
     }
 
     /// Opens the file at `path` to look at, never to write: read-only, with a shared lock, at
@@ -871,12 +1132,6 @@ impl ProjectFile {
             skew_derivation: false,
             #[cfg(test)]
             fail_next_save: false,
-            #[cfg(test)]
-            fail_next_sync: None,
-            #[cfg(test)]
-            fail_cuts: 0,
-            #[cfg(test)]
-            fail_appends: 0,
         })
     }
 
@@ -1155,21 +1410,35 @@ impl ProjectFile {
             upgrade_header(&self.file)?;
             self.version = Version::Current;
         }
-        #[cfg(test)]
-        if let Some(left) = self.fail_appends.checked_sub(1) {
-            self.fail_appends = left;
-            let (half, _) = record.split_at(record.len() / 2);
-            self.file.write_all_at(half, self.end)?;
-            return Err(io::Error::other("an append failing, for the test").into());
-        }
-        self.file.write_all_at(record, self.end)?;
-
-        let loc = Loc {
-            offset: self.end,
+        let offset = self.append_bytes(record)?;
+        Ok(Loc {
+            offset,
             len: record.len() as u64,
-        };
-        self.end += loc.len;
-        Ok(loc)
+        })
+    }
+
+    /// Writes `bytes`, whole framed records, at the end, and returns where they start: every
+    /// record this file takes goes through here.
+    ///
+    /// Nothing may be written while the file is still to be cut back to its last save point (see
+    /// [`ProjectFile::discard_unsaved`]): a record appended then could be named by a save point
+    /// past bytes that never reached the disk.
+    ///
+    /// If the write fails, whatever it wrote lies past the end: the next append overwrites it, or
+    /// the cut takes it off.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Io`].
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<u64, FileError> {
+        debug_assert!(
+            !self.doubtful,
+            "a record written to a file still to be cut back to its last save point"
+        );
+        let start = self.end;
+        self.file.write_all_at(bytes, start)?;
+        self.end += bytes.len() as u64;
+        Ok(start)
     }
 
     /// `key`'s latest tile record, decompressed; `None` if the tile is absent.
@@ -1539,8 +1808,7 @@ impl ProjectFile {
     /// buffer and written with one write: each is its key's latest bounds record, placed against
     /// an open cut by `stamp`, as [`ProjectFile::write_bounds`] places one.
     ///
-    /// If the write fails, none of them is recorded (the bytes written past the end, if any, are
-    /// overwritten by the next append).
+    /// If the write fails, none of them is recorded (see [`ProjectFile::append_bytes`]).
     ///
     /// # Errors
     ///
@@ -1565,10 +1833,7 @@ impl ProjectFile {
         if buffer.is_empty() {
             return Ok(());
         }
-        let start = self.end;
-        let written = size(buffer.len())?;
-        self.file.write_all_at(&buffer, start)?;
-        self.end += written;
+        let start = self.append_bytes(&buffer)?;
         for (key, at, len) in placed {
             let loc = Loc {
                 offset: start + at,
@@ -1703,7 +1968,8 @@ impl ProjectFile {
     /// the kernel may have dropped the unwritten pages, and a later sync that succeeds proves
     /// nothing about them. A save point past them could rest on a hole. So the file must be cut
     /// back to its last save point before it is written again, and every record since appended
-    /// again: [`crate::Project`], which saves a project file, does so at once.
+    /// again: [`crate::Project`], which saves a project file, does so at once. Until then the file
+    /// takes no record.
     ///
     /// # Errors
     ///
@@ -1713,18 +1979,25 @@ impl ProjectFile {
         if self.access == Access::ReadOnly {
             return Err(FileError::ReadOnly);
         }
+        let saved = self.write_durable_save_point();
+        self.doubtful |= saved.is_err();
+        saved
+    }
+
+    /// [`ProjectFile::save`]'s writes and syncs, for it to mark the file in doubt if one fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectFile::save`].
+    fn write_durable_save_point(&mut self) -> Result<u64, FileError> {
         self.cut = None;
         // Tiles are durable before the Index that names them.
-        #[cfg(test)]
-        self.fail_sync(SaveSync::Records)?;
         self.file.sync_data()?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_save) {
             return Err(io::Error::other("a save failing, for the test").into());
         }
         let appended = self.append_index()?;
-        #[cfg(test)]
-        self.fail_sync(SaveSync::Index)?;
         self.file.sync_data()?;
         Ok(self.commit_index(appended))
     }
@@ -1738,7 +2011,9 @@ impl ProjectFile {
     ///
     /// What is read from then on is the last save point's state, whether the cut succeeds or not.
     /// If it fails, the file must not be appended to until [`ProjectFile::retry_discard`]
-    /// succeeds.
+    /// succeeds. A cut made but not synced is made again then: a sync that succeeds after one that
+    /// failed doesn't strictly prove the shorter length reached the disk, but nothing better can be
+    /// asked, and a file system that failed to record it refuses what follows.
     ///
     /// The last save point must be durable, so this is for a file saved by [`ProjectFile::save`]
     /// alone, never one a recovery writer streams ([`ProjectFile::write_save_point`] syncs
@@ -1767,11 +2042,6 @@ impl ProjectFile {
         self.cut = None;
         self.end = self.saved_end;
         self.version = self.saved_version;
-        #[cfg(test)]
-        if let Some(left) = self.fail_cuts.checked_sub(1) {
-            self.fail_cuts = left;
-            return Err(io::Error::other("a cut failing, for the test").into());
-        }
         self.file.set_len(self.end)?;
         self.file.sync_all()?;
         self.doubtful = false;
@@ -2211,34 +2481,25 @@ impl ProjectFile {
 
     /// Makes the sync `at` of the next [`ProjectFile::save`] fail, `pages` saying what becomes of
     /// everything past the last save point. A later sync succeeds, as the kernel's do.
-    pub(crate) const fn fail_next_sync(&mut self, at: SaveSync, pages: Pages) {
-        self.fail_next_sync = Some((at, pages));
+    pub(crate) fn fail_next_sync(&self, at: SaveSync, pages: Pages) {
+        let pass = match at {
+            SaveSync::Records => 0,
+            SaveSync::Index => 1,
+        };
+        let lose_from = (pages == Pages::Lost).then_some(self.saved_end);
+        calls::fail(&self.file, calls::Kind::Sync, pass, lose_from);
     }
 
     /// Makes the next `count` cuts back to the last save point fail, leaving the file as it is.
-    pub(crate) const fn fail_cuts(&mut self, count: u32) {
-        self.fail_cuts = count;
-    }
-
-    /// Makes the next append of one record fail with half of it written.
-    pub(crate) const fn fail_next_append(&mut self) {
-        self.fail_appends = 1;
-    }
-
-    /// Fails as [`ProjectFile::fail_next_sync`] asked, if `at` is the sync it named.
-    ///
-    /// # Errors
-    ///
-    /// [`FileError::Io`] if it is; [`FileError::TooLarge`] if the zeros can't be made.
-    fn fail_sync(&mut self, at: SaveSync) -> Result<(), FileError> {
-        let Some((_, pages)) = self.fail_next_sync.take_if(|(sync, _)| *sync == at) else {
-            return Ok(());
-        };
-        if pages == Pages::Lost {
-            let lost = usize::try_from(self.end - self.saved_end).or(Err(FileError::TooLarge))?;
-            self.file.write_all_at(&vec![0; lost], self.saved_end)?;
+    pub(crate) fn fail_cuts(&self, count: u32) {
+        for _ in 0..count {
+            calls::fail(&self.file, calls::Kind::SetLen, 0, None);
         }
-        Err(io::Error::other("a sync failing, for the test").into())
+    }
+
+    /// Makes the next write to the file fail with half of it made.
+    pub(crate) fn fail_next_append(&self) {
+        calls::fail(&self.file, calls::Kind::Write, 0, None);
     }
 
     /// Payload bytes of the last Index.

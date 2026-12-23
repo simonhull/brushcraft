@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::file::calls::{Call, made};
 use crate::file::{Pages, SaveSync};
 use crate::stroke_record::tests::wobbly;
 
@@ -424,12 +425,27 @@ fn save_failing_to_cut(dir: &TestDir, map: &mut CorrectionMap, cuts: u32) -> (Pr
     (project, saved)
 }
 
+/// Asserts that `calls` begin with a cut to `saved` bytes, synced, and only then a record written
+/// there.
+fn assert_cut_first(calls: &[(Call, bool)], saved: u64) {
+    assert!(
+        matches!(
+            calls,
+            [(Call::SetLen(len), true), (Call::Sync, true), (Call::Write { at, .. }, true), ..]
+                if (*len, *at) == (saved, saved)
+        ),
+        "a cut to {saved}, before anything is written: {:?}",
+        &calls[..calls.len().min(4)]
+    );
+}
+
 #[test]
 fn a_cut_that_failed_once_is_made_before_the_next_save() {
     let dir = TestDir::new();
     let mut map = CorrectionMap::new();
-    let (mut project, _) = save_failing_to_cut(&dir, &mut map, 1);
-    assert_saved(project.save());
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 1);
+    let calls = made(&dir.path("p.bcrf"), || assert_saved(project.save()));
+    assert_cut_first(&calls, saved);
     project.close(false).unwrap();
     assert_project_file(&dir.path("p.bcrf"), &map, "cut, then saved again");
 }
@@ -438,8 +454,11 @@ fn a_cut_that_failed_once_is_made_before_the_next_save() {
 fn a_cut_that_failed_once_is_made_before_copying_ahead() {
     let dir = TestDir::new();
     let mut map = CorrectionMap::new();
-    let (mut project, _) = save_failing_to_cut(&dir, &mut map, 1);
-    assert!(copy_all(&mut project) > 1, "in slices again");
+    let (mut project, saved) = save_failing_to_cut(&dir, &mut map, 1);
+    let calls = made(&dir.path("p.bcrf"), || {
+        assert!(copy_all(&mut project) > 1, "in slices again");
+    });
+    assert_cut_first(&calls, saved);
     assert_saved(project.save());
     project.close(false).unwrap();
     assert_project_file(&dir.path("p.bcrf"), &map, "cut, then copied again");

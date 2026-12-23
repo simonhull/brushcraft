@@ -38,7 +38,8 @@
 //! page cache has it, and a project closed and opened again would take it for a good save point. A
 //! cut that fails is tried again before the file is next written, which fails until it succeeds,
 //! and once more as the project lets the file go. If that fails too, the next open can't tell: the
-//! kernel reported the failed sync to the save, and won't again.
+//! kernel reported the failed sync to the save, and won't again. Nor can a cut whose own sync
+//! fails, then succeeds when tried again, be strictly shown to be on disk.
 //!
 //! # Saving comes first
 //!

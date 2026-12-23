@@ -1,8 +1,6 @@
 //! Display records in the file: tile records of the display channel (see [`crate::display`]),
 //! read as derived data (one that doesn't read counts as unknown) and written many at a time.
 
-use std::os::unix::fs::FileExt as _;
-
 use geom::TileKey;
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 
@@ -154,8 +152,8 @@ impl ProjectFile {
     /// open cut by `stamp`, as a bound is. The records carry [`DISPLAY_OP`], and no op is noted:
     /// they move no head.
     ///
-    /// If the write fails, none of them is recorded (the bytes written past the end, if any, are
-    /// overwritten by the next append).
+    /// If the write fails, none of them is recorded (see
+    /// [`ProjectFile::append_bytes`]).
     ///
     /// The records are compressed here, on the calling thread, which suits a few. Many go
     /// through [`frame_display_on`], compressed on the store's workers, then
@@ -204,9 +202,7 @@ impl ProjectFile {
         if buffer.is_empty() {
             return Ok(());
         }
-        let start = self.end;
-        self.file.write_all_at(&buffer, start)?;
-        self.end += size(buffer.len())?;
+        let start = self.append_bytes(&buffer)?;
         for (key, at, len) in placed {
             let loc = Loc {
                 offset: start + at,

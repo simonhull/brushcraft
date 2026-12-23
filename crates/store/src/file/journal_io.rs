@@ -6,8 +6,6 @@
 //! of them. An op has many batches, one a flush, so unlike stroke records they are never
 //! deduplicated: each append is a flush's own.
 
-use std::os::unix::fs::FileExt;
-
 use super::error::FileError;
 use super::lock::Access;
 use super::{Loc, ProjectFile};
@@ -67,8 +65,8 @@ impl ProjectFile {
     /// point holds them, so a sync before it must cover them: they move the open cut's named end,
     /// if one is open.
     ///
-    /// If the write fails, none of them is recorded (the bytes written past the end, if any, are
-    /// overwritten by the next append).
+    /// If the write fails, none of them is recorded (see
+    /// [`ProjectFile::append_bytes`]).
     ///
     /// # Errors
     ///
@@ -82,9 +80,7 @@ impl ProjectFile {
         if buffer.is_empty() {
             return Ok(());
         }
-        let start = self.end;
-        self.file.write_all_at(&buffer, start)?;
-        self.end += size(buffer.len())?;
+        let start = self.append_bytes(&buffer)?;
         let mut offset = start;
         for record in framed {
             let len = size(record.len())?;
