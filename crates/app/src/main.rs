@@ -16,7 +16,19 @@
 //! and the brush (`[` and `]` its size, `-` and `=` its strength); F frames the model, as opening
 //! the project does; Ctrl+S saves ([`saving`]). A window opens a project with what a crash left of
 //! it ([`ProjectToOpen::open_restoring`]), saying so on a note the user can answer by going back
-//! to the last save, which swaps the project under the running window ([`swap`]).
+//! to the last save, which swaps the project under the running window ([`swap`]). A window's run
+//! closes its project once the event loop has ended ([`settled`]), as its [`End`] says: the close
+//! bar's Save while dabs still land has the window go at once, and the process finishes unseen,
+//! landing and saving with no window, a failure said in a desktop notification ([`notify`]).
+//!
+//! **Opening a project a finisher holds** takes over from it ([`takeover`]): before any window, the
+//! new instance asks the finisher to stop and waits for its locks ([`takeover::make_way`]), then
+//! opens the project as usual, restoring what the finisher's recovery file holds, the stroke still
+//! landing among it. The finisher listens for that between its batches ([`finish_heard`]), on a
+//! socket bound before its window goes ([`listen`]),
+//! stops, and exits with success. One that doesn't answer in 5 s, or can't be reached, leaves the
+//! window to open with the "Finishing your last session" bar, which opens the project once its
+//! locks are free ([`ProjectToOpen::open_when_free`]).
 //!
 //! In a window ([`window`]) the main thread runs winit's event loop. With `--offscreen
 //! --frames N` there is no window: frames are drawn into a texture, so the gate opens and
@@ -31,6 +43,14 @@ mod cli;
 mod dialogs;
 mod frame;
 mod navigate;
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "elsewhere there is no bus client yet, so what it alone uses goes unused"
+    )
+)]
+mod notify;
 mod overlay;
 mod pace;
 mod paths;
@@ -42,8 +62,11 @@ mod saving;
 mod screenshot;
 mod script;
 mod sculpting;
+mod takeover;
 #[cfg(test)]
 mod test_dir;
+#[cfg(test)]
+mod testing;
 mod uploads;
 mod window;
 
@@ -63,12 +86,14 @@ use store::{
 use winit::event_loop::EventLoop;
 
 use crate::cli::Options;
+use crate::dialogs::LastStroke;
 use crate::frame::schedule::Next;
-use crate::frame::{Brush, GpuWait, NoPen, Owner, Reopen, Setup, Uploads as _};
+use crate::frame::{Brush, Finished, GpuWait, NoPen, Owner, Reopen, Setup, Uploads};
 use crate::pace::{Pacer, SystemTimer};
 use crate::pick::Picker;
 use crate::render_thread::{Hooks, RenderThread};
 use crate::sculpting::Sculpting;
+use crate::takeover::{Patience, SocketDir, Way};
 use crate::uploads::GpuResidency;
 use crate::window::WindowApp;
 
@@ -101,10 +126,13 @@ pub(crate) fn start(mut project: Project, gpu: Arc<Gpu>, mut setup: Setup) -> Re
             let brush = Sculpting::new(&mut project);
             let owner = Owner::new(project, brush, residency, setup, Instant::now());
             // Opening a project starts framed (a scripted run's path sets its view instead).
-            Ok(match picker {
+            let mut owner = match picker {
                 Some(picker) => owner.with_picker(picker).framed(),
                 None => owner,
-            })
+            };
+            // A stroke a restore found still landing, before any frame: on screen in the first.
+            owner.resume_stroke();
+            Ok(owner)
         }
         Err(error) => {
             let keep = project.has_unsaved_edits();
@@ -140,6 +168,22 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
+    /// The summary of a window's run that never opened its project: it waited for the session
+    /// before to let go of it ([`takeover`]), and was closed first. On `adapter` presenting as
+    /// `presentation`, its pen stream as `pen` says.
+    pub(crate) fn waited(adapter: String, presentation: Presentation, pen: String) -> Self {
+        Self {
+            frames: 0,
+            adapter,
+            presentation,
+            tiles: "none: the project never opened".to_owned(),
+            scene: "none".to_owned(),
+            pen,
+            phases: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
     /// The summary of `owner`'s run: `adapter` presenting as `presentation`. Take it before
     /// the owner closes.
     pub(crate) fn of(owner: &AppOwner, adapter: String, presentation: Presentation) -> Self {
@@ -168,6 +212,11 @@ pub(crate) enum End {
     Keep,
     /// It goes: Don't save on the close bar, the one way here.
     Discard,
+    /// It lands and is saved with no window, the process finishing unseen
+    /// ([`frame::Owner::finish_unseen_unless`]): Save on the close bar while dabs were still
+    /// landing, once the recovery file held every dab placed. A failure keeps the recovery file
+    /// and says so in a desktop notification ([`notify`]).
+    Finish,
 }
 
 /// A window's run as it ended: how it went, and its frame loop if it got that far, to close once
@@ -180,6 +229,9 @@ pub(crate) struct Ended {
     pub(crate) owner: Option<AppOwner>,
     /// What becomes of what isn't saved.
     pub(crate) end: End,
+    /// The takeover socket of a run that ends finishing unseen ([`End::Finish`]), bound before
+    /// the window went ([`listen`]); `None` for any other end, or if none could be bound.
+    pub(crate) listener: Option<takeover::Listener>,
 }
 
 /// A GPU's name and backend, as the overlay and the summary show it.
@@ -202,6 +254,9 @@ pub(crate) enum OpenNote {
         /// What was found.
         candidate: RecoveryCandidate,
     },
+    /// Found work went to a copy, saved, and its last stroke couldn't be finished: the copy holds
+    /// the rest ([`sculpting::finish_restored`]).
+    CopyUnfinished,
 }
 
 /// Whether `one` and `other` are one file, however they are spelled: through a symbolic link, with
@@ -252,7 +307,8 @@ pub(crate) struct Reopened {
     copied: Option<SaveOutcome>,
     /// Why a copy couldn't be made, the project then open as before and `note` asking again.
     failed: Option<anyhow::Error>,
-    /// What to say about the project.
+    /// What to say about the project, a copy of found work whose last stroke couldn't be finished
+    /// included ([`OpenNote::CopyUnfinished`]).
     note: Option<OpenNote>,
 }
 
@@ -266,6 +322,15 @@ pub(crate) struct ProjectToOpen {
     path: PathBuf,
     /// How to open it.
     config: ProjectConfig,
+}
+
+/// `project`, its dab journal told the layout of the rows the brush journals.
+///
+/// The layout is [`stroke::DAB_FORMAT`]. Every project the app opens or restores is passed
+/// through here, so no stroke's rows go unlabelled (format 0, which a restore refuses).
+fn journalling(mut project: Project) -> Project {
+    project.set_dab_format(stroke::DAB_FORMAT);
+    project
 }
 
 impl ProjectToOpen {
@@ -293,8 +358,35 @@ impl ProjectToOpen {
     ///
     /// If the project doesn't open (it leaves no recovery file then).
     pub(crate) fn open(self) -> Result<Project> {
-        Project::open(&self.path, self.config)
-            .with_context(|| format!("opening {}", self.path.display()))
+        let opened = Project::open(&self.path, self.config)
+            .with_context(|| format!("opening {}", self.path.display()));
+        opened.map(journalling)
+    }
+
+    /// The project file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Opens it as [`ProjectToOpen::open_as`] does, if nobody holds it: `None` while it is locked
+    /// ([`takeover::is_locked`]), or the open finds it so. The waiting window's look, every
+    /// [`takeover::LOCK_POLL`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectToOpen::open_as`], but for the project being held.
+    pub(crate) fn open_when_free(
+        &self,
+        options: &Options,
+    ) -> Result<Option<(Project, Option<OpenNote>)>> {
+        if takeover::is_locked(&self.path) {
+            return Ok(None);
+        }
+        match self.clone().open_as(options) {
+            Ok(opened) => Ok(Some(opened)),
+            Err(error) if held_elsewhere(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Opens it as the run in `options` should: bringing back what a crash left, or not.
@@ -347,7 +439,7 @@ impl ProjectToOpen {
             candidates.find(|candidate| candidate.status == status)
         };
         if let Some(candidate) = has(CandidateStatus::Restorable) {
-            match Project::restore(candidate, self.config.clone()) {
+            match Project::restore(candidate, self.config.clone()).map(journalling) {
                 // A save by another instance came between the listing and the restore: the file is
                 // on an earlier save now, and is that note's to offer.
                 Ok(project) if project.path().is_none() => {
@@ -392,7 +484,10 @@ impl ProjectToOpen {
         let (project, kept, copied, failed, note) = match reopen {
             Reopen::LastSave { kept } => (self.clone().open()?, Some(kept), None, None, None),
             Reopen::Copy { candidate } => match self.open_copy(&candidate) {
-                Ok((project, saved)) => (project, None, Some(saved), None, None),
+                Ok((project, saved, last)) => {
+                    let note = (last == LastStroke::Unfinished).then_some(OpenNote::CopyUnfinished);
+                    (project, None, Some(saved), None, note)
+                }
                 Err(error) => {
                     let note = OpenNote::EarlierVersion { candidate };
                     (self.clone().open()?, None, None, Some(error), Some(note))
@@ -409,18 +504,34 @@ impl ProjectToOpen {
     }
 
     /// Restores `candidate` and saves it beside the project, which goes unwritten: the copy is
-    /// the project from then on, and its recovery file gives way to one of the copy's. On an error
-    /// the restored project closes again, keeping the recovery file.
+    /// the project from then on, and its recovery file gives way to one of the copy's. A stroke
+    /// the work was still landing lands first, whole ([`sculpting::finish_restored`]), so the copy
+    /// holds every dab of it; one that can't be finished leaves the restored tiles, and the
+    /// [`LastStroke`] returned says so. On an error the restored project closes again, keeping
+    /// the recovery file: as it was found if the landing failed ([`Project::close_untouched`]), so
+    /// a retry finds the same stroke to land.
     ///
     /// # Errors
     ///
-    /// If it can't be restored, or saved.
-    fn open_copy(&self, candidate: &RecoveryCandidate) -> Result<(Project, SaveOutcome)> {
-        let restoring = Project::restore(candidate, self.config.clone());
+    /// If it can't be restored, its last stroke landed, or the copy saved.
+    fn open_copy(
+        &self,
+        candidate: &RecoveryCandidate,
+    ) -> Result<(Project, SaveOutcome, LastStroke)> {
+        let restoring = Project::restore(candidate, self.config.clone()).map(journalling);
         let mut project = restoring.context("restoring the work found")?;
+        let last = match sculpting::finish_restored(&mut project) {
+            Ok(last) => last,
+            Err(error) => {
+                // As found, for a retry: a close would flush the stroke the failure ended, its
+                // dabs not landed counted landed, and the partial landing with it.
+                project.close_untouched();
+                return Err(error.context("finishing the last stroke of the work found"));
+            }
+        };
         let path = copy_path(&self.path);
         match project.save_as(&path) {
-            Ok(saved) => Ok((project, saved)),
+            Ok(saved) => Ok((project, saved, last)),
             Err(error) => {
                 let failed = anyhow::Error::new(error);
                 let failed = failed.context(format!("saving {}", path.display()));
@@ -463,6 +574,24 @@ impl ProjectToOpen {
     }
 }
 
+/// Whether `error`, of opening a project, says another process holds it: its project file or
+/// its recovery file is locked. A finisher does that until it has saved, or stopped
+/// ([`takeover`]).
+pub(crate) fn held_elsewhere(error: &anyhow::Error) -> bool {
+    let mut causes = error.chain();
+    causes.any(|cause| {
+        let file = matches!(cause.downcast_ref(), Some(store::FileError::Locked));
+        let project = matches!(
+            cause.downcast_ref(),
+            Some(
+                ProjectError::Store(store::FileError::Locked)
+                    | ProjectError::NotRestorable(CandidateStatus::ProjectInUse)
+            )
+        );
+        file || project
+    })
+}
+
 /// Swaps `old`'s project for the one `reopen` asks for on the same `gpu`, as `setup` says.
 ///
 /// The old one closes first, for its file lock. The render thread must have settled
@@ -499,25 +628,127 @@ pub(crate) fn swap(
 
 /// Runs the app in a window until it closes (or has drawn a scripted run's frames).
 ///
+/// A run that restores (an interactive one) clears its way first ([`takeover::make_way`]): a
+/// finisher holding the project is asked to stop, and waited for, before any window; one that
+/// doesn't let go has the window wait for it. A scripted or measured run takes nothing over. A
+/// run that ends finishing unseen listens for the next instance's takeover in turn.
+///
 /// # Errors
 ///
 /// If the event loop or the window fails, or the frame loop does.
 fn run_window(options: Options, project: ProjectToOpen) -> Result<Summary> {
+    let sockets = SocketDir::from_env();
+    let way = if options.restores() {
+        takeover::make_way(project.path(), sockets.as_ref(), Patience::DEFAULT)
+    } else {
+        Way::Clear
+    };
     let (done, outcome) = mpsc::channel();
+    let app = WindowApp::new(options, project, (way, sockets), done);
     let ran = EventLoop::new()
         .context("starting the event loop")?
-        .run_app(WindowApp::new(options, project, done))
+        .run_app(app)
         .context("running the event loop");
     let Ok(ended) = outcome.try_recv() else {
         ran?;
         bail!("the event loop ended without closing the project");
     };
     let closing = (ended.owner, ended.end);
-    settled(ended.run, ran, closing, AppOwner::close, AppOwner::discard)
+    // Bound as the window went: openers can ask from then on.
+    let listener = ended.listener;
+    let ends = Ends {
+        close: AppOwner::close,
+        discard: AppOwner::discard,
+        finish: move |owner: AppOwner| finish_heard(owner, listener, desktop_notification, || {}),
+    };
+    settled(ended.run, ran, closing, ends)
+}
+
+/// The finisher's ears: none here, as there is no takeover socket yet.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn listen(
+    path: Option<&Path>,
+    sockets: Option<&SocketDir>,
+) -> Option<takeover::Listener> {
+    let _no_socket = (path, sockets);
+    None
+}
+
+/// The finisher's ears: a takeover socket for the project file at `path` in `sockets`.
+///
+/// `None` if there is none to listen on, said on stderr. Bound as the window goes, before the
+/// landing ([`crate::window`]), so an opener never finds a finisher that can't hear it.
+#[cfg(target_os = "linux")]
+pub(crate) fn listen(
+    path: Option<&Path>,
+    sockets: Option<&SocketDir>,
+) -> Option<takeover::Listener> {
+    let (path, sockets) = (path?, sockets?);
+    let bound = takeover::FileIdentity::of(path)
+        .map_err(anyhow::Error::new)
+        .and_then(|file| takeover::Listener::bind(sockets, file).map_err(anyhow::Error::new));
+    match bound {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            let path = path.display();
+            saving::log(&format!("brushcraft: no takeover for {path}: {error:#}"));
+            None
+        }
+    }
+}
+
+/// Finishes `owner` unseen ([`Owner::finish_unseen_unless`]), stopping once `listener` hears it
+/// asked to; failures are said through `notify`.
+///
+/// Then it answers everyone who asked, the project closed by then, its locks free
+/// ([`takeover::Listener::answer`]). A stop that couldn't make its flush durable is said on
+/// stderr: the recovery file holds its last durable save point, which the opener restores. With
+/// no listener (no socket could be bound) it finishes all the same: an opener then waits.
+///
+/// `look` is called at each of the finisher's looks for a takeover, before each batch: nothing
+/// for the app, which passes a no-op; a test's progress.
+///
+/// # Errors
+///
+/// As [`Owner::finish_unseen_unless`]. A takeover is no failure.
+fn finish_heard<B: Brush, U: Uploads>(
+    owner: Owner<B, U>,
+    mut listener: Option<takeover::Listener>,
+    notify: impl FnOnce(&str, &str),
+    mut look: impl FnMut(),
+) -> Result<()> {
+    let asked = || {
+        look();
+        listener
+            .as_mut()
+            .is_some_and(takeover::Listener::stop_asked)
+    };
+    let finished = owner.finish_unseen_unless(notify, asked);
+    if let Some(listener) = listener {
+        listener.answer();
+    }
+    match finished? {
+        Finished::Done | Finished::Stopped { flushed: true } => {}
+        Finished::Stopped { flushed: false } => saving::log(
+            "brushcraft: stopped for another window, but crash protection couldn't keep up: the \
+             most recent work may not have been kept",
+        ),
+    }
+    Ok(())
+}
+
+/// The ways a window's frame loop can close, one for each [`End`].
+struct Ends<C, D, F> {
+    /// [`End::Keep`]: what it holds lands, and stays in the recovery file.
+    close: C,
+    /// [`End::Discard`]: what isn't saved goes.
+    discard: D,
+    /// [`End::Finish`]: it lands and is saved, unseen.
+    finish: F,
 }
 
 /// How a window's run ended, once its owner has closed, whatever `run` and the event loop's `ran`
-/// say: through `close`, or through `discard` if the run's [`End`] says so.
+/// say: through the one of `ends` its [`End`] says.
 ///
 /// So what it holds lands and the project closes after any failure, unless the user said to drop
 /// it. The first error is the one returned, with those after it as its context.
@@ -529,14 +760,29 @@ fn settled<O>(
     run: Result<Summary>,
     ran: Result<()>,
     (owner, end): (Option<O>, End),
-    close: impl FnOnce(O) -> Result<()>,
-    discard: impl FnOnce(O) -> Result<()>,
+    ends: Ends<
+        impl FnOnce(O) -> Result<()>,
+        impl FnOnce(O) -> Result<()>,
+        impl FnOnce(O) -> Result<()>,
+    >,
 ) -> Result<Summary> {
     let closed = owner.map_or(Ok(()), |owner| match end {
-        End::Keep => close(owner),
-        End::Discard => discard(owner),
+        End::Keep => (ends.close)(owner),
+        End::Discard => (ends.discard)(owner),
+        End::Finish => (ends.finish)(owner),
     });
     said_too(said_too(run, ran), closed)
+}
+
+/// Shows the finisher's word of a failed save as a desktop notification ([`notify::send`]).
+///
+/// `summary` is its title, `body` its text. With no bus, or none that answers, it is said in the
+/// log alone, as the run's error is anyway.
+fn desktop_notification(summary: &str, body: &str) {
+    if let Err(error) = notify::send(summary, body) {
+        let error = anyhow::Error::new(error);
+        saving::log(&format!("brushcraft: notifying \"{summary}\": {error:#}"));
+    }
 }
 
 /// `first`, or `later`'s error if it was fine; if both failed, the first error with the later as
@@ -780,7 +1026,7 @@ mod tests {
 
     /// Makes one edit of `project` as a stroke does, moving a vertex by `lift`.
     fn edit_by(project: &mut Project, lift: f32) {
-        project.begin_stroke().expect("begun");
+        project.begin_stroke_and_wait().expect("begun");
         let edited = project.store().edit_tile(edited_tile(), |tile| {
             tile.set(1, 1, Vec3::new(0.0, 0.0, lift))
         });
@@ -816,6 +1062,47 @@ mod tests {
     fn close(project: Project) {
         let keep = project.has_unsaved_edits();
         project.close(keep).expect("closed");
+    }
+
+    /// The dab formats of the batches the recovery file `path` holds, read once closed.
+    fn dab_formats(path: &Path) -> Vec<u32> {
+        let file = store::ProjectFile::open(path).expect("the recovery file opens");
+        let formats = file
+            .batches()
+            .map(|batch| batch.expect("a batch").dab_format());
+        formats.collect()
+    }
+
+    /// Journals a dab of a stroke begun on `project`, and closes it keeping its recovery file:
+    /// returns the batches' dab formats.
+    fn journalled_formats(mut project: Project) -> Vec<u32> {
+        project.begin_stroke_and_wait().expect("begun");
+        project
+            .journal_placed(&[[0; store::DAB_BYTES]])
+            .expect("journalled");
+        let recovery = project.recovery_path().expect("a recovery file").to_owned();
+        project.close(true).expect("closed");
+        dab_formats(&recovery)
+    }
+
+    #[test]
+    fn every_project_the_app_opens_journals_the_brush_s_dab_format() {
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        let opened = opening.clone().open().expect("opened");
+        assert_eq!(
+            journalled_formats(opened),
+            vec![stroke::DAB_FORMAT],
+            "opened"
+        );
+        left_work(&opening);
+        let (restored, note) = opening.open_restoring().expect("opened");
+        assert!(matches!(note, Some(OpenNote::Restored { .. })), "{note:?}");
+        assert_eq!(
+            journalled_formats(restored),
+            vec![stroke::DAB_FORMAT],
+            "restored"
+        );
     }
 
     #[test]
@@ -1156,6 +1443,257 @@ mod tests {
         kept.close(false).expect("closed");
     }
 
+    /// Every finest tile of `project`, face by face.
+    fn finest_tiles(project: &mut Project) -> Vec<TileKey> {
+        let level = Level::new(FINEST).expect("a level");
+        let per_side = u16::try_from(level.tiles_per_side()).expect("a few");
+        let faces = project.store().mesh().faces();
+        let keys = faces.flat_map(|face| {
+            (0..per_side).flat_map(move |ty| {
+                (0..per_side)
+                    .map(move |tx| TileKey::displacement(face, level, tx, ty).expect("a tile"))
+            })
+        });
+        keys.collect()
+    }
+
+    /// Every finest tile's surface in `project`, face by face.
+    fn every_surface(project: &mut Project) -> Vec<Vec<Vec3>> {
+        let keys = finest_tiles(project);
+        let store = project.store();
+        let tiles = keys
+            .into_iter()
+            .map(|key| store.evaluate(key).expect("evaluated").to_vec());
+        tiles.collect()
+    }
+
+    /// The farthest any vertex of `one` is from the same vertex of `other`.
+    fn farthest(one: &[Vec<Vec3>], other: &[Vec<Vec3>]) -> f32 {
+        assert_eq!(one.len(), other.len(), "the same tiles");
+        let tiles = one.iter().zip(other);
+        let apart = tiles.flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (*a - *b).length()));
+        apart.fold(0.0, f32::max)
+    }
+
+    /// The dabs of a stroke over the tile the tests edit, each at one of its vertices, raising the
+    /// surface along it.
+    fn dabs_on_the_edited_tile(project: &mut Project) -> Vec<stroke::Dab> {
+        let vertices = surface(project);
+        let at = vertices.iter().step_by(7).take(12);
+        let dabs = (0..).zip(at).map(|(seq, p)| {
+            let out = p.normalized().expect("a vertex off the centre");
+            stroke::Dab {
+                position: [p.x, p.y, p.z],
+                normal: [out.x, out.y, out.z],
+                tangent: [-out.y, out.x, 0.0],
+                radius: 0.2,
+                strength: 0.05,
+                hardness: 0.5,
+                seq,
+                ..stroke::Dab::default()
+            }
+        });
+        dabs.collect()
+    }
+
+    /// Lands `dabs` on `project` as a stroke's finest work, through a stroke state of its own.
+    fn land(project: &mut Project, index: &mut store::SpatialIndex, dabs: &[stroke::Dab]) {
+        let mut state = sculpt::Stroke::new(project.store());
+        sculpt::apply_dabs(project.store(), index, &mut state, dabs).expect("applied");
+    }
+
+    /// What [`left_landing_on_an_earlier_save`] leaves.
+    struct LeftLanding {
+        /// The recovery file.
+        file: PathBuf,
+        /// The surface the crash left: 3 of the stroke's dabs landed.
+        left: Vec<Vec<Vec3>>,
+        /// The surface of every dab landed on the save the work was made on, never killed.
+        whole: Vec<Vec<Vec3>>,
+        /// The stroke's op.
+        op: store::OpId,
+        /// The stroke's rows not landed, as journalled: those after its first 3.
+        rows: Vec<[u8; store::DAB_BYTES]>,
+    }
+
+    /// What the stroke [`left_landing_on_an_earlier_save`] leaves is like.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Rows {
+        /// Its dabs, in rows of this layout.
+        Of(u32),
+        /// Its dabs in the brush's layout, the last of them one no landing takes (a normal with
+        /// no direction): finishing it fails.
+        LastRefused,
+    }
+
+    /// A crash with a stroke landing on `opening`, the project saved by a later session since.
+    ///
+    /// The stroke is journalled in rows as `rows` says, 3 of its dabs landed.
+    fn left_landing_on_an_earlier_save(opening: &ProjectToOpen, rows: Rows) -> LeftLanding {
+        let mut crashed = opening.clone().open().expect("opened");
+        let format = match rows {
+            Rows::Of(format) => format,
+            Rows::LastRefused => stroke::DAB_FORMAT,
+        };
+        crashed.set_dab_format(format);
+        let mut dabs = dabs_on_the_edited_tile(&mut crashed);
+        assert!(dabs.len() > 3, "dabs left to land: {}", dabs.len());
+        if rows == Rows::LastRefused
+            && let Some(last) = dabs.last_mut()
+        {
+            last.normal = [0.0; 3];
+        }
+        let level = crashed.store().display_finest().expect("a display layer");
+        let (mut index, _) = crashed.load_index(level, |_, _| {}).expect("an index");
+        let op = crashed.begin_stroke_and_wait().expect("begun");
+        let journalled: Vec<[u8; store::DAB_BYTES]> =
+            dabs.iter().map(|dab| bytemuck::cast(*dab)).collect();
+        crashed.journal_placed(&journalled).expect("journalled");
+        land(&mut crashed, &mut index, dabs.get(..3).expect("dabs"));
+        crashed.journal_landed(3).expect("counted");
+        crashed
+            .tick(Instant::now() + store::FLUSH_INTERVAL * 2)
+            .expect("ticked");
+        testing::settle(&mut crashed);
+        let left = every_surface(&mut crashed);
+        let file = crashed.recovery_path().expect("protected").to_owned();
+        // A crash: nothing closes it.
+        drop(crashed);
+        let whole = if rows == Rows::LastRefused {
+            // No landing takes them all.
+            left.clone()
+        } else {
+            let mut never_killed = opening.clone().open().expect("opened");
+            let (mut whole_index, _) = never_killed.load_index(level, |_, _| {}).expect("an index");
+            never_killed.begin_stroke_and_wait().expect("begun");
+            land(&mut never_killed, &mut whole_index, &dabs);
+            let whole = every_surface(&mut never_killed);
+            never_killed.close(false).expect("closed");
+            whole
+        };
+        let mut later = opening.clone().open().expect("opened");
+        edit(&mut later);
+        drop(later.save().expect("saved"));
+        later.close(false).expect("closed");
+        let unlanded = journalled.get(3..).expect("rows").to_vec();
+        LeftLanding {
+            file,
+            left,
+            whole,
+            op,
+            rows: unlanded,
+        }
+    }
+
+    #[test]
+    fn open_as_a_copy_lands_the_last_stroke_whole_first() {
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        let found = left_landing_on_an_earlier_save(&opening, Rows::Of(stroke::DAB_FORMAT));
+        assert!(
+            farthest(&found.left, &found.whole) > 1e-3,
+            "the dabs not landed move the surface"
+        );
+        let copy = Reopen::Copy {
+            candidate: candidate(&opening, &found.file),
+        };
+        let reopened = opening.reopen(copy).expect("reopened");
+        assert!(reopened.failed.is_none(), "{:?}", reopened.failed);
+        assert!(reopened.copied.is_some(), "said as a save");
+        assert_eq!(reopened.note, None, "nothing more to say");
+        let mut project = reopened.project;
+        assert!(!project.has_unsaved_edits(), "it's saved");
+        // Within the stored rounding of the run never killed: every dab, once.
+        let apart = farthest(&every_surface(&mut project), &found.whole);
+        assert!(apart < 1e-4, "the copy holds the whole stroke: {apart} off");
+        project.close(false).expect("closed");
+        assert!(!found.file.exists(), "in the copy, so no longer found");
+    }
+
+    #[test]
+    fn a_copy_whose_last_stroke_cant_be_finished_has_the_tiles_and_says_so() {
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        // Rows of a layout this app doesn't read.
+        let found = left_landing_on_an_earlier_save(&opening, Rows::Of(stroke::DAB_FORMAT + 1));
+        let copy = Reopen::Copy {
+            candidate: candidate(&opening, &found.file),
+        };
+        let reopened = opening.reopen(copy).expect("reopened");
+        assert!(reopened.failed.is_none(), "{:?}", reopened.failed);
+        assert!(reopened.copied.is_some(), "said as a save");
+        let note = reopened.note.as_ref().expect("a note");
+        assert_eq!(*note, OpenNote::CopyUnfinished);
+        // The copy is saved: the bar offers no way back, and says what's missing.
+        let now = Instant::now();
+        let mut dialogs = dialogs::Dialogs::new(
+            render::surface::Size::new(640, 400),
+            1.0,
+            ui::Blend::Display,
+            now,
+        );
+        dialogs.note(note, LastStroke::Whole, now);
+        let bar = dialogs.bar().expect("the note");
+        let actions: Vec<dialogs::Action> = bar.controls().iter().map(|c| c.action).collect();
+        assert_eq!(
+            actions,
+            [dialogs::Action::Dismiss],
+            "nothing but putting it away"
+        );
+        assert_eq!(bar.title(), "Your work is saved as a copy");
+        assert_eq!(bar.details(), [dialogs::UNFINISHED_STROKE]);
+        let mut project = reopened.project;
+        assert_eq!(every_surface(&mut project), found.left, "the tiles it left");
+        project.close(false).expect("closed");
+        assert!(!found.file.exists(), "in the copy, so no longer found");
+    }
+
+    #[test]
+    fn a_copy_whose_last_stroke_fails_to_land_keeps_the_work_and_opens_the_project() {
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        let found = left_landing_on_an_earlier_save(&opening, Rows::LastRefused);
+        let candidate = candidate(&opening, &found.file);
+        let copy = Reopen::Copy {
+            candidate: candidate.clone(),
+        };
+        let reopened = opening.reopen(copy).expect("reopened");
+        let failed = reopened.failed.as_ref().expect("the copy failed");
+        assert!(
+            format!("{failed:#}").contains("finishing the last stroke"),
+            "{failed:#}"
+        );
+        assert!(reopened.copied.is_none(), "no copy saved");
+        assert_eq!(
+            reopened.note,
+            Some(OpenNote::EarlierVersion { candidate }),
+            "the note asks again"
+        );
+        let project = reopened.project;
+        assert_eq!(
+            project.path(),
+            Some(opening.path.as_path()),
+            "the project, as it was"
+        );
+        project.close(false).expect("closed");
+        assert!(found.file.exists(), "the work kept where it was found");
+        let beside = dir.path().join("first-sculpt-recovered.bcrf");
+        assert!(!beside.exists(), "and no copy left behind");
+
+        // As it was found: a retry restores the same stroke, its dabs not landed all there.
+        let again = listed(&opening)
+            .into_iter()
+            .find(|found_again| found_again.path == found.file);
+        let again = again.expect("still listed");
+        let mut restored = Project::restore(&again, opening.config).expect("restored");
+        let open = restored.take_open_stroke().expect("a stroke found");
+        let open = open.expect("its journal usable");
+        assert_eq!(open.op(), found.op, "the same stroke");
+        assert_eq!(open.landed(), 3, "landed as the crash left it");
+        assert_eq!(open.dabs(), found.rows.as_slice(), "the same rows");
+        drop(restored.close(true));
+    }
+
     /// Makes `dir`'s directory read-only, or writable again.
     #[cfg(unix)]
     fn writable(dir: &TestDir, writable: bool) {
@@ -1486,7 +2024,7 @@ mod tests {
 
     /// An edit of another vertex than `edit_by`'s.
     fn project_edit_elsewhere(project: &mut Project) {
-        project.begin_stroke().expect("begun");
+        project.begin_stroke_and_wait().expect("begun");
         let edited = project.store().edit_tile(edited_tile(), |tile| {
             tile.set(2, 2, Vec3::new(0.0, 0.0, 0.5))
         });
@@ -1527,6 +2065,19 @@ mod tests {
         }
     }
 
+    /// The ways to close a test's owner: `close` and `discard`, and a finisher nobody asked for.
+    fn ends<C, D>(close: C, discard: D) -> Ends<C, D, impl FnOnce(()) -> Result<()>>
+    where
+        C: FnOnce(()) -> Result<()>,
+        D: FnOnce(()) -> Result<()>,
+    {
+        Ends {
+            close,
+            discard,
+            finish: |()| panic!("nobody asked to finish unseen"),
+        }
+    }
+
     /// However the run or its event loop failed, the frame loop closes: what it holds lands, and
     /// the op ends. An early return on the error would lose them.
     #[test]
@@ -1541,43 +2092,43 @@ mod tests {
         for (run, ran) in cases {
             let failing = run.is_err() || ran.is_err();
             let mut closed = false;
+            let closing = |()| {
+                closed = true;
+                Ok(())
+            };
             let outcome = settled(
                 run,
                 ran,
                 (Some(()), End::Keep),
-                |()| {
-                    closed = true;
-                    Ok(())
-                },
-                |()| panic!("nobody said so"),
+                ends(closing, |()| panic!("nobody said so")),
             );
             assert!(closed, "closed all the same");
             assert_eq!(outcome.is_err(), failing);
         }
         let keep = (Some(()), End::Keep);
-        let no_room = |()| Err(anyhow!("no room"));
-        let both = settled(failed(), Ok(()), keep, no_room, |()| Ok(()));
+        let no_room = || ends(|()| Err(anyhow!("no room")), |()| Ok(()));
+        let both = settled(failed(), Ok(()), keep, no_room());
         let said = format!("{:#}", both.expect_err("failed"));
         assert!(
             said.contains("the device was lost") && said.contains("no room"),
             "{said}"
         );
-        let closing = settled(Ok(summary()), Ok(()), keep, no_room, |()| Ok(()));
+        let closing = settled(Ok(summary()), Ok(()), keep, no_room());
         assert!(closing.is_err(), "a close that failed fails the run");
     }
 
     #[test]
     fn settled_discards_when_the_run_says_so() {
         let mut discarded = false;
+        let discarding = |()| {
+            discarded = true;
+            Ok(())
+        };
         let outcome = settled(
             Ok(summary()),
             Ok(()),
             (Some(()), End::Discard),
-            |()| panic!("Don't save lands nothing"),
-            |()| {
-                discarded = true;
-                Ok(())
-            },
+            ends(|()| panic!("Don't save lands nothing"), discarding),
         );
         assert!(discarded, "it went the other way");
         outcome.expect("it went well");
@@ -1586,9 +2137,126 @@ mod tests {
             Ok(summary()),
             Ok(()),
             (Some(()), End::Discard),
-            |()| Ok(()),
-            |()| Err(anyhow!("no room")),
+            ends(|()| Ok(()), |()| Err(anyhow!("no room"))),
         );
         assert!(failed.is_err(), "a discard that failed fails the run");
+    }
+
+    /// Save on the close bar while dabs landed: the window has gone, and the owner finishes unseen,
+    /// never through the close that leaves the work unsaved.
+    #[test]
+    fn settled_finishes_when_the_run_says_so() {
+        let mut finished = false;
+        let outcome = settled(
+            Ok(summary()),
+            Ok(()),
+            (Some(()), End::Finish),
+            Ends {
+                close: |()| panic!("the save would be left unwritten"),
+                discard: |()| panic!("nobody said to drop it"),
+                finish: |()| {
+                    finished = true;
+                    Ok(())
+                },
+            },
+        );
+        assert!(finished, "it finished unseen");
+        outcome.expect("it went well");
+
+        let failed = settled(
+            Ok(summary()),
+            Ok(()),
+            (Some(()), End::Finish),
+            Ends {
+                close: |()| Ok(()),
+                discard: |()| Ok(()),
+                finish: |()| Err(anyhow!("no room")),
+            },
+        );
+        let said = format!(
+            "{:#}",
+            failed.expect_err("a finisher that failed fails the run")
+        );
+        assert!(said.contains("no room"), "{said}");
+    }
+
+    /// A finisher that never answers: the opener waits its patience, then the window waits with
+    /// the bar, saying how long, and opens the project once the locks are free, restoring what the
+    /// finisher left.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unanswered_takeover_waits_with_progress_then_opens() {
+        use std::time::Duration;
+
+        use render::surface::Size;
+        use ui::Blend;
+
+        use crate::dialogs::Dialogs;
+        use crate::takeover::{FileIdentity, Holder, Listener, Patience, SocketDir, Way};
+
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        let run = options(&opening, &[]);
+        // It holds the project, its work in its recovery file, and listens, never reading.
+        let mut finisher = opening.clone().open().expect("opened");
+        edit(&mut finisher);
+        let sockets = SocketDir::at(dir.path().join("brushcraft"));
+        let file = FileIdentity::of(&opening.path).expect("its identity");
+        let hung = Listener::bind(&sockets, file).expect("bound");
+        let held = opening.clone().open().expect_err("held");
+        assert!(held_elsewhere(&held), "{held:#}");
+
+        let patience = Patience {
+            answer: Duration::from_millis(200),
+            release: Duration::from_millis(200),
+        };
+        let asked = Instant::now();
+        let Way::Busy {
+            since,
+            holder: Holder::Finisher,
+        } = takeover::make_way(&opening.path, Some(&sockets), patience)
+        else {
+            panic!("nobody let go");
+        };
+        assert!(
+            asked.elapsed() >= patience.answer,
+            "it waited for an answer"
+        );
+        let now = Instant::now();
+        let mut bar = Dialogs::new(Size::new(640, 400), 1.0, Blend::Display, now);
+        bar.last_session(now.saturating_duration_since(since), now);
+        let said = bar.bar().expect("the bar");
+        assert_eq!(said.title(), "Finishing your last session");
+        assert_eq!(
+            said.details(),
+            ["Your project opens once it's done. 0:00 so far."]
+        );
+        let waiting = opening.open_when_free(&run).expect("nothing wrong");
+        assert!(waiting.is_none(), "still held: the window waits");
+
+        // The finisher goes, keeping its work, as a takeover or a failure leaves it.
+        finisher.close(true).expect("closed, the work kept");
+        drop(hung);
+        let (project, note) = opening
+            .open_when_free(&run)
+            .expect("opened")
+            .expect("free now");
+        assert!(matches!(note, Some(OpenNote::Restored { .. })), "{note:?}");
+        assert!(project.has_unsaved_edits(), "the work is back");
+        close(project);
+    }
+
+    #[test]
+    fn a_project_nobody_holds_opens_when_free_at_once() {
+        let dir = TestDir::new();
+        let opening = saved(&dir, "first-sculpt.bcrf");
+        let run = options(&opening, &[]);
+        let opened = opening.open_when_free(&run).expect("opened");
+        let (project, note) = opened.expect("free");
+        assert_eq!(note, None);
+        close(project);
+        let missing = to_open(&dir, &dir.path().join("missing.bcrf"));
+        let failed = missing.open_when_free(&run).expect_err("no file");
+        assert!(!held_elsewhere(&failed), "an error, not a wait: {failed:#}");
     }
 }

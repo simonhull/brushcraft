@@ -87,7 +87,12 @@
 //! What a restore gets is the recovery file's last durable save point. Whatever was appended
 //! after it, a flush cut short or tiles of the stroke in progress written back to make room,
 //! is discarded: a save point is the unit of durability, and replaying the tail could bring
-//! back half a stroke. At worst, the stroke in progress is lost.
+//! back half a stroke. A stroke whose dabs were still landing comes back from the dab journal
+//! that save point holds ([`Project::take_open_stroke`], [`Project::resume_stroke`]): its tiles
+//! as far as it had landed, its dabs not landed, and the surface it began on, all exact, to land
+//! the rest on; the app's landing gives the live result within half a quantization step per
+//! vertex it touches. At worst, about a second of placed dabs is lost, or, with a journal
+//! that can't be used, the dabs not landed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -104,16 +109,20 @@ use crate::index::{IndexError, LoadStats, SpatialIndex};
 use crate::meta::{Meta, ProjectId, Role, SavePoint};
 use crate::recovery::{RecoveryError, RecoveryWriter};
 use crate::stroke_record::StrokeRecord;
-use crate::tiles::{CacheError, Saved, StoreConfig, TileStore};
+use crate::tiles::{CacheError, JournalCountError, Saved, StoreConfig, TileStore};
 
 mod discover;
+mod journal;
 mod place;
+mod resume;
 
 pub use discover::find_recoveries;
 use discover::{not_restorable, past, recovery_heads, standing};
 use place::{
     create_clean, create_placed, create_recovery, place_new, retire, scratch, scratch_in, temporary,
 };
+use resume::Unresumed;
+pub use resume::{JournalUnusable, NotResumed, OpenStroke};
 
 /// The extension of a recovery file (and of a project file).
 const EXTENSION: &str = "bcrf";
@@ -241,6 +250,24 @@ pub enum ProjectError {
     /// stroke ended then, and its record is kept once. Nothing was recorded again.
     #[error("the stroke of op {0:?} has its record already")]
     AlreadyRecorded(OpId),
+    /// [`Project::journal_placed`] or [`Project::journal_landed`] with no stroke open: there is no
+    /// journal to add to. Nothing changed.
+    #[error("no stroke is open to journal dabs for")]
+    NoStroke,
+    /// The open stroke's journal refused what it was given: a landed count that goes back or
+    /// passes the dabs placed, or dabs past the last index a stroke counts. Nothing changed.
+    #[error("the stroke's dab journal refused it")]
+    Journal(#[from] JournalCountError),
+    /// [`Project::save`] or [`Project::save_as`] while the open stroke has dabs journalled and not
+    /// landed: a save lands every dab first, so the project file never depends on a journal.
+    /// Nothing was written; land them (or end the stroke), then save.
+    #[error("the stroke's dabs are still landing")]
+    StillLanding,
+    /// [`Project::resume_stroke`] was given a stroke it can't resume: another op began since the
+    /// restore (or an edit was made), the project has moved onto another recovery file since (a
+    /// save, or a roll-over), or the stroke is another project's. Nothing changed.
+    #[error("the stroke of op {0:?} can't be resumed")]
+    NotResumable(OpId),
 }
 
 /// Takes what `writer` left out: the tiles gone into `lost`, those only late into `left_out`.
@@ -341,8 +368,10 @@ pub struct RecoveryCandidate {
     /// Where that project file was when the recovery file was made; `None` as for `base`.
     pub base_path: Option<PathBuf>,
     /// The newest edit a restore brings back: the recovery file's head op at its last durable
-    /// save point. `None` if it holds no edits (or is damaged): restoring it gives the save
-    /// point alone, or for a project never saved, an empty project.
+    /// save point, or the op of the stroke its journal leaves landing if that is later (a
+    /// stroke that had landed nothing holds no tile edit, but its dabs are work a restore brings
+    /// back). `None` if it holds neither (or is damaged): restoring it gives the save point
+    /// alone, or for a project never saved, an empty project.
     pub last_edit: Option<OpId>,
     /// When the recovery file was last written to.
     pub modified: SystemTime,
@@ -441,6 +470,10 @@ pub struct Project {
     /// Tiles a flush left out with their slots valid, waiting to be reported the same way, unless
     /// a save writes them first.
     left_out: BTreeSet<geom::TileKey>,
+    /// An old recovery file a roll-over in [`Project::begin_stroke`] couldn't delete: that call
+    /// begins its stroke whatever happens, so it is reported by the next call that reports
+    /// ([`Project::report`]).
+    kept: Option<ProjectError>,
     /// Why crash protection is paused, if it is: the error of the last try to put a recovery
     /// file in place. `None` while protection runs.
     paused: Option<Arc<ProjectError>>,
@@ -467,6 +500,21 @@ pub struct Project {
     stroke: Option<OpId>,
     /// The op of the last stroke record kept: a second record of it is refused.
     recorded: Option<OpId>,
+    /// What [`Project::restore`] found of a stroke still landing, until
+    /// [`Project::take_open_stroke`] takes it; `None` for a project not restored, or with none.
+    open_stroke: Option<Result<OpenStroke, JournalUnusable>>,
+    /// The stroke [`Project::restore`] found still landing, until it is resumed or the next op
+    /// begins: then [`Project::begin_stroke`] closes it in the file.
+    unresumed: Option<Unresumed>,
+    /// Test hook: makes the next [`Project::resume_stroke`] fail at its last step, reopening the
+    /// op, after its journal is seeded.
+    #[cfg(test)]
+    fail_next_resume: bool,
+    /// Test hook: makes [`Project::resume_stroke`] fail to install the shape of this index (0 the
+    /// first), as a tile whose parents don't evaluate would, after those before it are installed
+    /// and charged. Taken by the call that meets it.
+    #[cfg(test)]
+    fail_install_at: Option<usize>,
     /// Test hook: makes the next placement of a recovery file a save or a roll-over makes fail
     /// after its temporary file is written and synced, before the rename, with an I/O error of
     /// this kind (see [`Unplaced::crash`](place::Unplaced::crash)).
@@ -578,6 +626,12 @@ impl Project {
     /// cut short, tiles of the stroke in progress) is discarded. The project's ops start past
     /// the newest edit of every recovery file of the project, as [`Project::open`]'s do.
     ///
+    /// A stroke still landing when the recovery file was last written is found then, its dabs
+    /// not landed and its pen-down surface read from the file, for the app to take
+    /// ([`Project::take_open_stroke`]) and land on ([`Project::resume_stroke`]). A journal that
+    /// can't be used never fails the restore: the restored tiles stand, and
+    /// [`Project::take_open_stroke`] says why.
+    ///
     /// # Errors
     ///
     /// [`ProjectError::NotRestorable`] with the candidate's status if it is neither of the two,
@@ -589,6 +643,26 @@ impl Project {
     /// [`ProjectError::Recovery`] if the writer's thread can't be started. The recovery file is
     /// kept on error.
     pub fn restore(
+        candidate: &RecoveryCandidate,
+        config: ProjectConfig,
+    ) -> Result<Self, ProjectError> {
+        let mut project = Self::restore_tiles(candidate, config)?;
+        let found = resume::find(&project.store);
+        project.unresumed = found
+            .as_ref()
+            .and_then(|found| found.as_ref().ok())
+            .map(OpenStroke::unresumed);
+        project.open_stroke = found;
+        Ok(project)
+    }
+
+    /// [`Project::restore`], but for the stroke still landing: the tiles, the files and the
+    /// writer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::restore`].
+    fn restore_tiles(
         candidate: &RecoveryCandidate,
         config: ProjectConfig,
     ) -> Result<Self, ProjectError> {
@@ -718,6 +792,7 @@ impl Project {
             recovery_dir: config.recovery_dir,
             unreported: BTreeSet::new(),
             left_out: BTreeSet::new(),
+            kept: None,
             paused: None,
             retry_at: None,
             retry_after: ROLL_OVER_RETRY,
@@ -725,6 +800,12 @@ impl Project {
             stranded: None,
             stroke: None,
             recorded: None,
+            open_stroke: None,
+            unresumed: None,
+            #[cfg(test)]
+            fail_next_resume: false,
+            #[cfg(test)]
+            fail_install_at: None,
             #[cfg(test)]
             fail_next_recovery: None,
             #[cfg(test)]
@@ -754,6 +835,9 @@ impl Project {
     /// the one before, and the next save saves its edits again.
     pub fn save(&mut self) -> Result<SaveOutcome, ProjectError> {
         let path = self.path.clone().ok_or(ProjectError::NoPath)?;
+        if self.store.is_landing() {
+            return Err(ProjectError::StillLanding);
+        }
         let mut kept = self.prepare_save()?;
         let mut project = self.file.take().ok_or(ProjectError::NoPath)?;
         let switched = self
@@ -828,6 +912,9 @@ impl Project {
     /// [`Project::save`] once the new file is in place and durable: the project goes on with
     /// the old one then.
     pub fn save_as(&mut self, path: &Path) -> Result<SaveOutcome, ProjectError> {
+        if self.store.is_landing() {
+            return Err(ProjectError::StillLanding);
+        }
         let path = std::path::absolute(path)?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(ProjectError::Exists(path));
@@ -989,11 +1076,37 @@ impl Project {
         first_failure.map_err(ProjectError::from)
     }
 
-    /// Whether the project has edits no save holds: any edit since the last save, or, for a
-    /// project never saved, any edit at all.
+    /// Closes the project leaving its recovery file exactly as its last durable save point left
+    /// it: the recovery writer stops where it is, with no flush, no roll-over and no stroke ended,
+    /// and the file is kept, its locks released. For work whose handling went wrong after a
+    /// restore, so the next restore finds it as this one did: unlike [`Project::close`] (and the
+    /// project's drop), which flush what the store holds now, a stroke the failure ended among it,
+    /// its dabs not landed counted landed.
+    ///
+    /// Whatever came after that save point is gone from the file, as a crash would leave it;
+    /// the store's own appends past it (tiles written back) are never read, as no save point
+    /// names them. An old recovery file still held is kept too.
+    pub fn close_untouched(mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abandon(&mut self.store);
+        }
+    }
+
+    /// Whether the project has work no save holds: any edit since the last save (or, for a
+    /// project never saved, any edit at all), dabs the open stroke placed and hasn't landed, or
+    /// a stroke a restore found still landing and nobody has resumed or closed yet. The last two
+    /// may hold no tile edit (a stroke that has landed nothing), but they are work the recovery
+    /// file keeps: a close must keep it ([`Project::close`]).
+    ///
+    /// A save ([`Project::save`], [`Project::save_as`]) made while a restored stroke is neither
+    /// resumed nor closed drops it: the save moves the project onto a new recovery file, which
+    /// holds none of its batches, and the stroke resumes no more. Resume it first to keep it.
     #[must_use]
     pub fn has_unsaved_edits(&self) -> bool {
-        self.store.has_unsaved_edits()
+        let unresumed = self
+            .unresumed
+            .is_some_and(|unresumed| unresumed.generation == self.store.generation());
+        self.store.has_unsaved_edits() || self.store.is_landing() || unresumed
     }
 
     /// The tile store, for edits and evaluation.
@@ -1053,17 +1166,105 @@ impl Project {
         self.store.working().meta().project()
     }
 
+    /// A stroke begins, and may land at once: [`Project::begin_stroke`], then
+    /// [`Project::wait_to_land`] if its pen-down cut is still to be taken, which blocks for at
+    /// most the flush in flight's syncs, and only when strokes come back to back. For tools,
+    /// tests and benches that land a stroke's dabs as they make them; the app begins strokes ahead
+    /// and lands once it may, so no frame waits.
+    ///
+    /// The stroke may land once this returns, whatever the wait met.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::begin_stroke`]. What the wait meets is not returned: an old recovery file a
+    /// roll-over couldn't delete ([`ProjectError::OldRecoveryKept`]) is kept for the next call
+    /// that reports; a flush that fails (its pen-down then unknown) or a roll-over that fails is
+    /// dropped, the writer's to meet again with its next trigger and report then, as for
+    /// [`Project::begin_stroke`]'s own cut.
+    pub fn begin_stroke_and_wait(&mut self) -> Result<OpId, ProjectError> {
+        let op = self.begin_stroke()?;
+        if !self.store.may_land() {
+            let waited = self.drive_to_land();
+            self.keep_report(waited);
+        }
+        Ok(op)
+    }
+
     /// A stroke begins: starts a new op in the store ([`TileStore::begin_op`]), which every
     /// edit of the stroke is part of, however many dabs it takes, and returns it: the op the
     /// stroke's record is made with ([`Project::end_stroke`]).
+    ///
+    /// The stroke's journal learns which save point will hold every tile as the stroke finds
+    /// them, its pen-down surface (see [`crate::DabBatch`]): a flush starts now if edits before it
+    /// wait, or the one in flight holds it, or the latest save point does. When strokes come back
+    /// to back, with edits since the cut in flight, it is the flush queued behind that one, and the
+    /// stroke **lands nothing until that cut is taken** ([`Project::may_land`]); it begins at once
+    /// all the same, its dabs placed, journalled and shown ahead. Nothing is copied here that a
+    /// flush wouldn't copy anyway. A stroke still open ends here first, its dabs counted landed.
+    ///
+    /// The stroke begins whatever the cut meets: crash protection never stops one. A failed cut
+    /// abandons its flush, which leaves the pen-down unknown (the journal can't be restored) and
+    /// the edits for the next trigger, which meets the failure again and reports it. A writer that
+    /// failed for good is replaced, as for any call; an old file it couldn't delete is reported by
+    /// the next call that reports ([`ProjectError::OldRecoveryKept`]), and so are tiles found lost.
     ///
     /// # Errors
     ///
     /// [`ProjectError::Cache`] with [`CacheError::OpsExhausted`] if the site's ops are used up.
     pub fn begin_stroke(&mut self) -> Result<OpId, ProjectError> {
+        // Strokes don't overlap (see `crate::recovery`, "A stroke's first landing waits for its
+        // cut"): a stroke landing while the next begins would edit past the next one's cut. A
+        // stroke beginning while the last one lands is the next roadmap item, which must revisit
+        // this.
+        debug_assert!(
+            !self.store.is_landing(),
+            "a stroke began while the last one's dabs were still landing"
+        );
+        // The stroke before ends here if it hasn't, its dabs counted landed, before the cut. So
+        // does a stroke a restore found still landing and nobody resumed: the file says so, or a
+        // second crash would offer it again over this op's edits.
+        self.store.end_journal();
+        if let Some(unresumed) = self.unresumed.take()
+            && unresumed.generation == self.store.generation()
+        {
+            self.store.close_restored_journal(
+                unresumed.op,
+                unresumed.landed,
+                unresumed.placed,
+                unresumed.pen_down,
+                unresumed.dab_format,
+            );
+        }
+        let pen_down = self.cut_before_op(Instant::now());
         let op = self.store.begin_op()?;
+        self.store.begin_journal(op, pen_down);
         self.stroke = Some(op);
         Ok(op)
+    }
+
+    /// Holds the recovery writer's thread back before its syncs until a stroke waits for its cut
+    /// ([`Project::wait_to_land`], and every landing that waits): a flush in flight encodes and
+    /// then stays in its tile sync, whatever the project's calls poll, so a stroke begun meanwhile
+    /// after edits since its cut certainly waits for the cut of the flush behind it, and the wait
+    /// lets the thread go. For other crates' tests, through the `test-hooks` feature; nothing with
+    /// no writer.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_recovery_syncs_until_waited(&self) {
+        if let Some(writer) = &self.writer {
+            writer.pause_syncs_until_waited();
+        }
+    }
+
+    /// Makes the recovery writer's next flush fail as it takes its cut, on the calling thread
+    /// before anything is written, as an append of its stroke records failing would: the flush is
+    /// abandoned and its edits wait for the next trigger. A stroke beginning then finds its
+    /// pen-down surface in no save point, and nothing reports it ([`Project::begin_stroke`]). For
+    /// other crates' tests, through the `test-hooks` feature; nothing with no writer.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_next_cut(&self) {
+        if let Some(writer) = &self.writer {
+            writer.fail_cuts(1);
+        }
     }
 
     /// A stroke ended, leaving `record`: flushes its edits to the recovery file in the
@@ -1117,12 +1318,14 @@ impl Project {
         self.recorded = Some(op);
         self.stroke = None;
         self.store.release_pen_down();
+        self.store.end_journal();
         self.end_stroke_at(Instant::now())
     }
 
-    /// A stroke ended with no record of it: as [`Project::end_stroke`] otherwise. For tools,
-    /// tests and benches only, whose edits no pen made; the app's strokes end with
-    /// [`Project::end_stroke`].
+    /// A stroke ended with no record of it: as [`Project::end_stroke`] otherwise. For a stroke
+    /// resumed after a restore ([`Project::resume_stroke`]), whose journal holds no pen samples
+    /// to record, once every dab has landed; and for tools, tests and benches, whose edits no pen
+    /// made. The app's live strokes end with [`Project::end_stroke`].
     ///
     /// # Errors
     ///
@@ -1130,7 +1333,21 @@ impl Project {
     pub fn end_unrecorded_stroke(&mut self) -> Result<(), ProjectError> {
         self.stroke = None;
         self.store.release_pen_down();
+        self.store.end_journal();
         self.end_stroke_at(Instant::now())
+    }
+
+    /// What [`Project::restore`] found of a stroke still landing when the recovery file was last
+    /// written, once: `None` if it found none (no journal, or its last stroke's dabs had all
+    /// landed), or for a project not restored, or once taken.
+    ///
+    /// `Some(Ok(stroke))` is a stroke to land on ([`Project::resume_stroke`]): its op, its dabs
+    /// not landed and its pen-down surface, read from the save point its batches name.
+    /// `Some(Err(why))` is a journal found and not used: the restored tiles stand, and the
+    /// stroke's dabs not landed are lost (see [`JournalUnusable`]). Either way the project is
+    /// open, its tiles as the recovery file's last save point holds them.
+    pub fn take_open_stroke(&mut self) -> Option<Result<OpenStroke, JournalUnusable>> {
+        self.open_stroke.take()
     }
 
     /// [`Project::end_stroke`] at `now`.
@@ -1243,6 +1460,9 @@ impl Project {
     /// [`ProjectError::Lost`] with the tiles gone, in key order; with none, and tiles left out,
     /// [`ProjectError::Unprotected`] with those.
     fn report(&mut self) -> Result<(), ProjectError> {
+        if let Some(kept) = self.kept.take() {
+            return Err(kept);
+        }
         if !self.unreported.is_empty() {
             let tiles = std::mem::take(&mut self.unreported);
             return Err(ProjectError::Lost(tiles.into_iter().collect()));
@@ -1347,9 +1567,10 @@ impl Project {
     /// after the move.
     ///
     /// The new file names the same save point. It is made under its temporary name, filled with
-    /// every edit from the store ([`TileStore::fill_roll_over`]: synced, a save point, synced),
-    /// and only then renamed into place, so a crash meanwhile leaves no file under a recovery
-    /// file's name that lacks the edits of the old one. Then the store swaps it in
+    /// every edit from the store ([`TileStore::fill_roll_over`]: synced, a save point, synced;
+    /// with a stroke open, its pen-down cut first, and its journal), and only then renamed into
+    /// place, so a crash meanwhile leaves no file under a recovery file's name that lacks the
+    /// edits of the old one, or holds the pen-down cut alone. Then the store swaps it in
     /// ([`TileStore::roll_over`]), the old file is deleted, and only then unlocked
     /// ([`Project::let_go`]), and a new writer streams into the new one. An old scratch file is
     /// only closed, which deletes it.

@@ -14,17 +14,27 @@
 //!    the bounds an index computes with no edit pending stay out, see [`crate::bounds`]), so the
 //!    save point names the bounds of the state the snapshot copies. The records of the strokes
 //!    ended by then go in with the same write's neighbour ([`TileStore::flush_strokes`]), so the
-//!    save point that holds a stroke's last edits holds its record. This is all a stroke end costs
-//!    the drawing thread, and it grows with the edits since the last flush.
+//!    save point that holds a stroke's last edits holds its record. The open stroke's dab journal
+//!    is cut at the same moment ([`TileStore::cut_journal`]): a [`crate::DabBatch`] of the dabs
+//!    placed and not yet written or landed, with the count landed as of the snapshot, so the count
+//!    describes exactly the tiles the snapshot copies (see `crate::tiles::journal`). This is all a
+//!    stroke end costs the drawing thread, and it grows with the edits since the last flush: a slot
+//!    copy per tile, and a copy of the dabs placed since (84 bytes each).
 //! 2. **Encoding** (writer): each copy is encoded, compressed and framed as a tile record, and the
-//!    records come back. A copy that doesn't encode is left out, and the bounds its edit could have
-//!    changed are appended as unknown, at the cut, whatever its slot holds now. If its live slot is
-//!    broken too, the tile is lost in the store, as a save loses one; a valid slot means the
-//!    failure was transient, and it stays dirty, for the next flush to try again.
+//!    records come back, with the journal's batches framed after them. A copy that doesn't encode
+//!    is left out, and the bounds its edit could have changed are appended as unknown, at the cut,
+//!    whatever its slot holds now. If its live slot is broken too, the tile is lost in the store,
+//!    as a save loses one; a valid slot means the failure was transient, and it stays dirty, for
+//!    the next flush to try again. A batch that doesn't encode abandons the flush instead (see
+//!    "Failure").
 //! 3. **Syncing tiles**: the owner appends the records to the working file
-//!    ([`TileStore::append_streamed`], page-cache writes), then asks the writer to `fdatasync` the
-//!    file. Appending a record clears its slot's dirty flag only if the slot is unchanged since the
-//!    snapshot; a slot edited meanwhile stays dirty, and the next flush takes it.
+//!    ([`TileStore::append_streamed`], page-cache writes), then the batches
+//!    ([`TileStore::append_journal`]), and asks the writer to `fdatasync` the file. Appending a
+//!    record clears its slot's dirty flag only if the slot is unchanged since the snapshot; a slot
+//!    edited meanwhile stays dirty, and the next flush takes it. The journal notes its batches
+//!    written only once they are appended, so a flush abandoned before then leaves them for the
+//!    next, and none is ever written twice. Both are appended before the sync is asked for, so the
+//!    sync covers them and the save point holds them.
 //! 4. **Syncing the save point**: once that sync has completed, the owner appends a save point
 //!    naming every tile (and bound) in the file, and asks for a second sync. When it completes, the
 //!    save point is durable: a crash from then on loses nothing up to the snapshot.
@@ -66,11 +76,55 @@
 //! flight: a trigger while one is queues the next, which starts as soon as the current one is
 //! durable and takes every edit made in the meantime.
 //!
+//! # A stroke's first landing waits for its cut
+//!
+//! A restore of a journalled stroke needs its **pen-down surface**, every tile as the stroke
+//! found them, in a save point (see [`crate::journal`]). A flush queued behind one in flight takes
+//! its snapshot only when it starts, so strokes back to back could leave no save point at the
+//! second's pen-down. So as a stroke's op begins, the owner asks
+//! [`RecoveryWriter::cut_before_op`] which flush's cut will hold it:
+//!
+//! - **No flush in flight:** if anything waits to be flushed, a flush starts now and its cut does;
+//!   otherwise the working file's latest save point does (or, before its first, the state the file
+//!   starts from).
+//! - **A flush in flight, no edit since its cut, and no valid tile left out of it:** that one's.
+//! - **Otherwise:** the next flush's, queued behind the one in flight. The stroke begins all the
+//!   same (its dabs are placed, journalled and shown ahead), but **lands nothing until that cut is
+//!   taken** ([`crate::Project::may_land`]): at most the flush in flight's syncs, and only when
+//!   strokes come back to back.
+//!
+//! One cut is in flight at a time: nothing is copied early, and the pen-down path costs nothing
+//! beyond a flush that starts. A flush whose encode left a valid tile out (a copy that failed for a
+//! reason that may pass) names that tile's older state, so it can't hold a pen-down: the next one
+//! does. And a flush holding one that leaves a valid tile out is abandoned
+//! ([`RecoveryError::Unpaired`]), as one carrying a batch is; a pen-down flush abandoned leaves the
+//! stroke's pen-down unknown, and its journal unusable for a restore (the tiles restore alone).
+//!
+//! This holds while strokes don't overlap: a stroke begins only once the last one's op has ended
+//! (every dab landed or dropped), so no edit of the last stroke follows the next one's cut.
+//!
 //! # Failure
 //!
 //! An error in any phase is returned by the call that met it, and the flush is abandoned, along
 //! with any flush queued behind it: the edits it held stay in the store's flush mark (or, if
-//! already appended, in the file waiting for a save point), and the next trigger tries again.
+//! already appended, in the file waiting for a save point), and the next trigger tries again. A
+//! stroke whose pen-down either was to hold learns it is unknown, and may land.
+//!
+//! A dab batch that doesn't encode ([`RecoveryError::Journal`]) is such an error, unlike a tile:
+//! its dabs stay in the journal for the next flush, with nothing of the flush appended. Leaving
+//! the batch out and writing the save point would name tiles with dabs landed past the count the
+//! file's last batch states, and a restore would land those dabs a second time. For the same
+//! reason a tile left out for a failure that may pass, in a flush that carries a batch, abandons
+//! the flush too ([`RecoveryError::Unpaired`]): the save point would name the tile's older state
+//! beside a count that counts its dabs landed. So does one in a flush holding a stroke's pen-down
+//! surface, which would name a surface the stroke never found. A broken slot is lost either way,
+//! and handled as in any flush first.
+//!
+//! So a valid tile that keeps failing to encode while a batch is due abandons every flush, with
+//! no save point, until it encodes, and its key is reported late each time
+//! ([`crate::ProjectError::Unprotected`]). That is accepted: a valid slot's copy fails only as
+//! compression does, which passes, and a slot found broken is lost, as in any flush, and stops
+//! abandoning them.
 //!
 //! A failed sync is different, and final for the file. After one, the kernel may have dropped
 //! the unsynced pages, so the records appended since the last durable save point may not be on
@@ -78,7 +132,8 @@
 //! nothing about them. So the writer stops writing to the file: it is **failed**, it never
 //! writes another save point there, and every trigger returns [`RecoveryError::NeedsNewFile`].
 //! The file stays at its last durable save point. The owner ([`crate::Project`]) rolls over to
-//! a new recovery file, copying every edit into it from the store, and starts a new writer.
+//! a new recovery file, copying every edit into it from the store (and the open stroke's
+//! pen-down surface and journal, so a stroke still landing survives it), and starts a new writer.
 //!
 //! A writer whose thread has stopped (it panicked) is failed too: no flush can be finished,
 //! and the edits a flush in flight snapshotted would never reach the file. The call that finds
@@ -106,8 +161,10 @@ use geom::TileKey;
 use thiserror::Error;
 
 use crate::feed::ConsumerId;
-use crate::file::{FileError, FileSyncer, FramedTile, frame_displacement};
-use crate::tiles::{CacheError, Snapshot, TileStore};
+use crate::file::{FileError, FileSyncer, FramedTile, frame_batch, frame_displacement};
+use crate::journal::{DabBatch, PenDown};
+use crate::stamp::Stamp;
+use crate::tiles::{CacheError, CutId, PenDownPoint, Snapshot, TileStore};
 
 /// The longest a [`RecoveryWriter::tick`] lets edits wait before it starts a flush.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -137,6 +194,19 @@ pub enum RecoveryError {
     /// the module notes): the edits need a new recovery file and a new writer.
     #[error("the recovery file failed to sync: the edits need a new one")]
     NeedsNewFile,
+    /// A dab batch of the open stroke's journal couldn't be encoded. The flush is abandoned
+    /// with nothing of it appended, and its dabs wait in the journal for the next (see the module
+    /// notes).
+    #[error("a dab batch of the stroke's journal couldn't be encoded")]
+    Journal(#[source] FileError),
+    /// A tile's copy didn't encode, for a failure that may pass, in a flush that carries a dab
+    /// batch or holds a stroke's pen-down surface. The flush is abandoned with none of its tiles
+    /// or batches appended: its save point would name the tile's older state beside a landed
+    /// count that counts its dabs, or as the surface the stroke found. The tile stays dirty and
+    /// the dabs in the journal, for the next flush; the pen-down is unknown (see the module
+    /// notes).
+    #[error("a tile of a flush with dab batches or a pen-down surface didn't encode")]
+    Unpaired,
     /// A reply arrived that the flush in flight wasn't waiting for: a bug in the writer.
     #[error("the recovery writer's thread replied out of step")]
     OutOfStep,
@@ -165,11 +235,24 @@ enum Phase {
     Failed,
 }
 
+/// The flush in flight's cut.
+#[derive(Debug, Clone, Copy)]
+struct Flight {
+    /// The cut's name: its journals' cut, and the flush a stroke's pen-down may wait on.
+    id: CutId,
+    /// The store's write the cut is at.
+    stamp: Stamp,
+    /// Whether its encode left a valid tile out: its save point names that tile's older state, so
+    /// it can't hold a pen-down surface.
+    left_valid_out: bool,
+}
+
 /// What the owner asks of the writer thread.
 #[derive(Debug)]
 enum Request {
-    /// Encode, compress and frame these copies as tile records.
-    Encode(Vec<Snapshot>),
+    /// Encode, compress and frame these copies as tile records, and these batches of the
+    /// journal as dab-batch records.
+    Encode(Vec<Snapshot>, Vec<DabBatch>),
     /// Sync this file. Each request carries the store's current working file, so a writer
     /// outlives a swap of the file.
     Sync(FileSyncer),
@@ -178,22 +261,31 @@ enum Request {
 /// What the writer thread answers, one reply per request, in order.
 #[derive(Debug)]
 enum Reply {
-    /// The framed records, in snapshot order, and the tiles whose copies didn't encode, left
-    /// out.
-    Encoded(Vec<FramedTile>, Vec<TileKey>),
+    /// The framed records, in snapshot order, the tiles whose copies didn't encode, left out,
+    /// and the framed batches, in order, or why one didn't encode.
+    Encoded(
+        Vec<FramedTile>,
+        Vec<TileKey>,
+        Result<Vec<Vec<u8>>, FileError>,
+    ),
     /// The sync completed, or why it failed.
     Synced(Result<(), FileError>),
 }
 
 /// Counts `n` down unless it is zero; whether it did.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn count_down(n: &std::sync::atomic::AtomicUsize) -> bool {
     n.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
 }
 
+/// The most rounds of flushes [`RecoveryWriter::finish`] makes: the flushes it finds, then a
+/// round for each kind of work the last let due (rows of a stroke whose pen-down it settled), with
+/// room to spare.
+const FINISH_ROUNDS: usize = 4;
+
 /// Test hooks shared with the writer thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Default)]
 struct Hooks {
     /// Syncs still to run before the failing ones start, counting down.
@@ -204,18 +296,38 @@ struct Hooks {
     /// Encodes still to fail, counting down: each fails as a transient compression error
     /// would, whatever the copy holds.
     failing_encodes: std::sync::atomic::AtomicUsize,
+    /// Encodes of dab batches still to fail, counting down, as [`Hooks::failing_encodes`] for
+    /// tiles.
+    failing_batch_encodes: std::sync::atomic::AtomicUsize,
+    /// Flushes still to fail as they take their cut, counting down: each fails on the owner
+    /// thread before anything is written, as an append of its stroke records failing would.
+    failing_cuts: std::sync::atomic::AtomicUsize,
     /// Bytes of snapshot copies handed to the writer thread and not yet dropped by it.
     in_flight: std::sync::atomic::AtomicUsize,
     /// The most [`Hooks::in_flight`] has been.
     peak_in_flight: std::sync::atomic::AtomicUsize,
-    /// Holds the writer thread back while set: it takes no request until it is cleared, so a
-    /// test can act while a flush is certainly in flight, its next reply not yet sent.
-    paused: std::sync::Mutex<bool>,
+    /// Holds the writer thread back while set: it takes no request (or, see [`Pause`], no sync)
+    /// until it is cleared, so a test can act while a flush is certainly in flight, its next
+    /// reply not yet sent.
+    paused: std::sync::Mutex<Pause>,
     /// Signalled when [`Hooks::paused`] is cleared.
     unpaused: std::sync::Condvar,
 }
 
-#[cfg(test)]
+/// Which requests the writer thread is held back from, in tests.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct Pause {
+    /// Every request.
+    all: bool,
+    /// Syncs only: a flush encodes, then waits in its tile sync.
+    syncs: bool,
+    /// Whether `syncs` lasts only until a stroke waits for its cut
+    /// ([`RecoveryWriter::wait_for_cut`]), which clears it.
+    until_waited: bool,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 impl Hooks {
     /// Whether this sync is to fail, counting it down.
     fn sync_fails(&self) -> bool {
@@ -225,6 +337,16 @@ impl Hooks {
     /// Whether this encode is to fail, counting it down.
     fn encode_fails(&self) -> bool {
         count_down(&self.failing_encodes)
+    }
+
+    /// Whether this batch's encode is to fail, counting it down.
+    fn batch_encode_fails(&self) -> bool {
+        count_down(&self.failing_batch_encodes)
+    }
+
+    /// Whether this flush's cut is to fail, counting it down.
+    fn cut_fails(&self) -> bool {
+        count_down(&self.failing_cuts)
     }
 
     /// The bytes `snapshots` hold: their slots' copies.
@@ -245,25 +367,27 @@ impl Hooks {
             .fetch_sub(Self::bytes_of(snapshots), Ordering::SeqCst);
     }
 
-    /// Holds the writer thread back, or lets it go. A poisoned lock is taken over as it is: it
-    /// guards a single flag.
-    fn pause(&self, paused: bool) {
-        *self
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = paused;
+    /// Holds the writer thread back from what `change` sets, or lets it go. A poisoned lock is
+    /// taken over as it is: it guards two flags.
+    fn pause(&self, change: impl FnOnce(&mut Pause)) {
+        change(
+            &mut self
+                .paused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         self.unpaused.notify_all();
     }
 
-    /// Blocks the writer thread for as long as it is held back.
-    fn wait_while_paused(&self) {
+    /// Blocks the writer thread for as long as it is held back from a request, a sync if `sync`.
+    fn wait_while_paused(&self, sync: bool) {
         let paused = self
             .paused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(
             self.unpaused
-                .wait_while(paused, |paused| *paused)
+                .wait_while(paused, |paused| paused.all || (sync && paused.syncs))
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
     }
@@ -289,6 +413,8 @@ pub struct RecoveryWriter {
     thread: Option<JoinHandle<()>>,
     /// Where the flush in flight is.
     phase: Phase,
+    /// The flush in flight's cut; `None` while idle.
+    flight: Option<Flight>,
     /// When a trigger that met a flush in flight came: the next flush is owed, and starts as
     /// soon as the current one is durable.
     queued: Option<Instant>,
@@ -311,8 +437,11 @@ pub struct RecoveryWriter {
     /// Those of them gone from memory too ([`RecoveryWriter::take_lost`]).
     lost: Vec<TileKey>,
     /// Test hooks shared with the writer thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     hooks: Arc<Hooks>,
+    /// Test record: the tiles each flush's snapshot copied, in the order taken.
+    #[cfg(test)]
+    copied: Vec<Vec<TileKey>>,
 }
 
 impl RecoveryWriter {
@@ -325,13 +454,13 @@ impl RecoveryWriter {
         let (requests, inbox) = mpsc::channel();
         let (outbox, replies) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let hooks = Arc::new(Hooks::default());
         let worker = Worker {
             requests: inbox,
             replies: outbox,
             stop: Arc::clone(&stop),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hooks: Arc::clone(&hooks),
         };
         let thread = thread::Builder::new()
@@ -345,6 +474,7 @@ impl RecoveryWriter {
             stop,
             thread: Some(thread),
             phase: Phase::Idle,
+            flight: None,
             queued: None,
             unconfirmed: false,
             last_flush: None,
@@ -353,8 +483,10 @@ impl RecoveryWriter {
             generation: store.generation(),
             skipped: Vec::new(),
             lost: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hooks,
+            #[cfg(test)]
+            copied: Vec::new(),
         })
     }
 
@@ -401,6 +533,122 @@ impl RecoveryWriter {
         Ok(())
     }
 
+    /// A flush is asked for at `now`, whatever [`FLUSH_INTERVAL`] says: one starts at once if
+    /// anything waits to be flushed (edits, tiles written back, a dab batch due, a failed flush
+    /// to confirm), or is queued behind the flush in flight, which starts it as soon as that one
+    /// is durable. Advances the flush in flight first; never blocks.
+    ///
+    /// The interval is untouched otherwise: a flush that starts here is the latest to have
+    /// started, as one a tick starts is, so the next timed one comes [`FLUSH_INTERVAL`] after it
+    /// (never sooner than a second after the last start, never later than a tick would have
+    /// made it). Nothing waiting starts nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`RecoveryWriter::tick`].
+    pub fn request(&mut self, store: &mut TileStore, now: Instant) -> Result<(), RecoveryError> {
+        self.poll(store)?;
+        if self.has_work(store) {
+            self.trigger(store, now)?;
+        }
+        Ok(())
+    }
+
+    /// Whether every edit and dab row the store holds is in a durable save point of the working
+    /// file: no flush in flight or queued, the writer not failed, and nothing a flush would
+    /// write (see [`RecoveryWriter::request`]). Edits made after a request make it false again
+    /// until a flush takes them too.
+    #[must_use]
+    pub fn is_flushed(&self, store: &TileStore) -> bool {
+        self.is_idle() && !self.is_failed() && !self.has_work(store)
+    }
+
+    /// A stroke's op is about to begin, at `now`, before its first edit: says which flush's cut
+    /// will hold every tile as the op finds them, its pen-down surface, starting it or queueing it
+    /// if need be (see the module notes, "A stroke's first landing waits for its cut"). It
+    /// doesn't advance the flush in flight, and copies nothing a flush wouldn't.
+    ///
+    /// [`PenDownPoint::Next`] says the stroke must land nothing until the flush queued behind
+    /// the one in flight has taken its cut ([`TileStore::may_land`]).
+    ///
+    /// # Errors
+    ///
+    /// [`RecoveryError::NeedsNewFile`] if the writer has failed; any [`RecoveryError`] of
+    /// starting a flush, which is abandoned (see the module notes). No save point holds the
+    /// pen-down surface then.
+    pub(crate) fn cut_before_op(
+        &mut self,
+        store: &mut TileStore,
+        now: Instant,
+    ) -> Result<PenDownPoint, RecoveryError> {
+        if self.phase == Phase::Failed {
+            return Err(RecoveryError::NeedsNewFile);
+        }
+        if self.phase == Phase::Idle {
+            if self.has_work(store) {
+                self.start(store, now)?;
+            }
+            return Ok(self.flight.map_or_else(
+                || PenDownPoint::Known(latest_save_point(store)),
+                |flight| PenDownPoint::Flush(flight.id),
+            ));
+        }
+        if let Some(flight) = self.flight
+            && !flight.left_valid_out
+            && !store.written_since(flight.stamp)
+        {
+            return Ok(PenDownPoint::Flush(flight.id));
+        }
+        self.queued.get_or_insert(now);
+        Ok(PenDownPoint::Next)
+    }
+
+    /// Makes the next `fail` flushes fail as they take their cut, on the owner thread before
+    /// anything is written, as an append of their stroke records failing would: the flush is
+    /// abandoned, its edits left for the next trigger, and the writer stays usable.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn fail_cuts(&self, fail: usize) {
+        self.hooks.failing_cuts.store(fail, Ordering::SeqCst);
+    }
+
+    /// Holds the writer thread back before its syncs, as the tests' `pause_syncs` does,
+    /// until a stroke waits for its cut ([`RecoveryWriter::wait_for_cut`]), which lets it go.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn pause_syncs_until_waited(&self) {
+        self.hooks.pause(|pause| {
+            pause.syncs = true;
+            pause.until_waited = true;
+        });
+    }
+
+    /// Blocks until the open stroke may land ([`TileStore::may_land`]): its pen-down flush,
+    /// queued behind the one in flight, has taken its cut, or the flushes were abandoned (the
+    /// pen-down is then unknown). For a landing that can't wait for frames: a close's or a save's.
+    /// Returns at once if the stroke may land already.
+    ///
+    /// # Errors
+    ///
+    /// As [`RecoveryWriter::poll`]; the stroke may land then too, its pen-down unknown.
+    pub(crate) fn wait_for_cut(&mut self, store: &mut TileStore) -> Result<(), RecoveryError> {
+        // A test holding the syncs until a stroke waits: this one does.
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.hooks.pause(|pause| {
+            if std::mem::take(&mut pause.until_waited) {
+                pause.syncs = false;
+            }
+        });
+        while !store.may_land() {
+            if matches!(self.phase, Phase::Idle | Phase::Failed) {
+                // Nothing will take the cut: only a bug leaves a pen-down waiting with no flush
+                // in flight, and the stroke must not wait on it for ever.
+                store.pen_downs_abandoned();
+                return Ok(());
+            }
+            self.wait_step(store)?;
+        }
+        Ok(())
+    }
+
     /// Advances the flush in flight as far as the writer thread's replies allow, without
     /// blocking: appends encoded records, writes the save point once the tiles are synced, and
     /// starts a queued flush once the save point is durable.
@@ -423,18 +671,30 @@ impl RecoveryWriter {
         Ok(())
     }
 
-    /// Flushes every edit made so far and waits until it is durable: the flush in flight and any
-    /// queued after it, then one more for the edits since, all blocking the calling thread.
-    /// `now` is when it started, for [`RecoveryWriter::tick`]'s interval.
+    /// Flushes every edit and journal row made so far and waits until it is durable: the flush
+    /// in flight and any queued after it, then one more for the edits since, all blocking the
+    /// calling thread, and again while work is left. A stroke that waited for its cut has rows due
+    /// only once the flush holding its pen-down settles, so one round can leave them: the next
+    /// writes them. `now` is when it started, for [`RecoveryWriter::tick`]'s interval.
+    ///
+    /// Each round settles what made the next one due: a round for the pen-down's flush and one
+    /// for the rows it let due. A bound of a few rounds holds them all the same, so a bug that
+    /// left work due for ever couldn't hang the caller; [`RecoveryWriter::is_flushed`] would then
+    /// say so.
     ///
     /// # Errors
     ///
     /// Any [`RecoveryError`] of a step on the way.
     pub fn finish(&mut self, store: &mut TileStore, now: Instant) -> Result<(), RecoveryError> {
         self.poll(store)?;
-        self.trigger(store, now)?;
-        while !matches!(self.phase, Phase::Idle | Phase::Failed) {
-            self.wait_step(store)?;
+        for _ in 0..FINISH_ROUNDS {
+            self.trigger(store, now)?;
+            while !matches!(self.phase, Phase::Idle | Phase::Failed) {
+                self.wait_step(store)?;
+            }
+            if self.phase == Phase::Failed || !self.has_work(store) {
+                break;
+            }
         }
         Ok(())
     }
@@ -454,6 +714,10 @@ impl RecoveryWriter {
     /// Unsubscribes from the store's change feed and stops the writer thread at once, leaving
     /// whatever isn't flushed: for a recovery file about to be removed, which nothing need reach.
     pub(crate) fn abandon(self, store: &mut TileStore) {
+        // No flush in flight will end: its cut, and the pen-down surfaces waiting on it, are given
+        // up with the file.
+        store.drop_journal_cut();
+        store.pen_downs_abandoned();
         store.unsubscribe_stream(self.consumer);
     }
 
@@ -504,10 +768,13 @@ impl RecoveryWriter {
     }
 
     /// Whether a trigger now would have anything to flush: edits not yet in the working file,
-    /// tiles in it since its last save point (written back to make room), or a failed flush to
-    /// confirm.
+    /// tiles in it since its last save point (written back to make room), a dab batch due, or a
+    /// failed flush to confirm.
     fn has_work(&self, store: &TileStore) -> bool {
-        self.unconfirmed || store.has_unflushed(self.consumer) || store.has_unsaved_records()
+        self.unconfirmed
+            || store.has_unflushed(self.consumer)
+            || store.has_unsaved_records()
+            || store.has_journal_work()
     }
 
     /// A trigger at `now`: starts a flush, or queues one if a flush is in flight (keeping the
@@ -528,9 +795,9 @@ impl RecoveryWriter {
         }
     }
 
-    /// Starts a flush at `at`: snapshots the dirty slots and hands them to the writer thread.
-    /// With nothing to encode it goes straight to syncing, if the file holds tiles no save point
-    /// names yet or the last flush failed, and does nothing otherwise.
+    /// Starts a flush at `at`: snapshots the dirty slots and cuts the journal, and hands both to
+    /// the writer thread. With nothing to encode it goes straight to syncing, if the file holds
+    /// tiles no save point names yet or the last flush failed, and does nothing otherwise.
     ///
     /// # Errors
     ///
@@ -539,34 +806,54 @@ impl RecoveryWriter {
     fn start(&mut self, store: &mut TileStore, at: Instant) -> Result<(), RecoveryError> {
         self.queued = None;
         let owed = std::mem::take(&mut self.unconfirmed);
-        store.open_cut();
+        let stamp = store.open_cut();
         self.generation = store.generation();
         let before = self.skipped.len();
         let snapshot = store
             .snapshot_dirty(self.consumer, &mut self.skipped)
             .and_then(|snapshots| {
-                // The bounds of the snapshot's state, at the same cut, and the records of the
-                // strokes it ends.
+                #[cfg(any(test, feature = "test-hooks"))]
+                if self.hooks.cut_fails() {
+                    return Err(CacheError::WriteBack(FileError::Io(io::Error::other(
+                        "a failing cut, for a test",
+                    ))));
+                }
+                // The journal as of the snapshot, so its landed count is the snapshot's; the
+                // bounds of the snapshot's state, at the same cut; and the records of the strokes
+                // it ends.
+                let (id, batches) = store.cut_journal()?;
                 store.flush_bounds(self.skipped.get(before..).unwrap_or_default())?;
                 store.flush_strokes()?;
-                Ok(snapshots)
+                Ok((snapshots, id, batches))
             });
         // A dirty slot with no op is a broken one: lost, not late.
         self.lost
             .extend(self.skipped.get(before..).unwrap_or_default());
         let started = match snapshot {
-            Ok(snapshots) if !snapshots.is_empty() => {
+            Ok((snapshots, id, batches)) => {
                 #[cfg(test)]
-                self.hooks.sent(&snapshots);
-                self.send(Request::Encode(snapshots))
-                    .map(|()| self.phase = Phase::Encoding)
-            }
-            Ok(_) if owed || store.has_unsaved_records() => self.request_tile_sync(store),
-            // Nothing to flush: the interval keeps running from the last real flush, and no
-            // save point follows the cut.
-            Ok(_) => {
-                store.drop_cut();
-                return Ok(());
+                self.copied.push(snapshots.iter().map(|s| s.key).collect());
+                let flight = Flight {
+                    id,
+                    stamp,
+                    left_valid_out: false,
+                };
+                if !snapshots.is_empty() || !batches.is_empty() {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.hooks.sent(&snapshots);
+                    self.flight = Some(flight);
+                    self.send(Request::Encode(snapshots, batches))
+                        .map(|()| self.phase = Phase::Encoding)
+                } else if owed || store.has_unsaved_records() {
+                    self.flight = Some(flight);
+                    self.request_tile_sync(store)
+                } else {
+                    // Nothing to flush: the interval keeps running from the last real flush, no
+                    // save point follows the cut, and the latest holds what the cut does.
+                    store.drop_cut();
+                    store.pen_down_settled(id, latest_save_point(store));
+                    return Ok(());
+                }
             }
             Err(e) => Err(e.into()),
         };
@@ -612,7 +899,12 @@ impl RecoveryWriter {
             return Err(RecoveryError::OutOfStep);
         }
         match (self.phase, reply) {
-            (Phase::Encoding, Reply::Encoded(tiles, broken)) => {
+            (Phase::Encoding, Reply::Encoded(tiles, broken, batches)) => {
+                let flight = self.flight.ok_or(RecoveryError::OutOfStep)?;
+                // A batch left out would leave the save point naming tiles past the landed
+                // count of the file's last batch: the flush is abandoned before anything of it is
+                // appended, and the journal keeps the dabs for the next.
+                let batches = batches.map_err(RecoveryError::Journal)?;
                 // Every tile left out is unprotected by this save point, which names unknown
                 // bounds for whatever its at-cut edit could change. Only a broken live slot is
                 // lost in memory; a valid one stays dirty, for the next flush to retry.
@@ -623,7 +915,25 @@ impl RecoveryWriter {
                 self.skipped.extend(broken.iter().copied());
                 self.lost.extend(lost.iter().copied());
                 store.forget_bounds_at_cut(&broken, &lost)?;
+                // A valid tile left out keeps its older state in the save point, which the
+                // batch's landed count would count past, or a stroke would take for the surface
+                // it found: nothing of the flush is appended, and the tile and the dabs wait for
+                // the next. A lost one is gone either way.
+                let left_valid_out = broken.len() > lost.len();
+                // Whether a stroke's pen-down waits on it is the store's to say: a journal begun
+                // on it, or one queued for the next flush, which its cut took up.
+                if left_valid_out && (!batches.is_empty() || store.pen_down_on(flight.id)) {
+                    return Err(RecoveryError::Unpaired);
+                }
+                // Then it can hold no pen-down a stroke begins on later.
+                if let Some(in_flight) = &mut self.flight {
+                    in_flight.left_valid_out = left_valid_out;
+                }
+                let id = flight.id;
                 store.append_streamed(self.consumer, &tiles)?;
+                // Before the sync is asked for, so it covers them and the save point holds them;
+                // the journal moves on only once they are in the file.
+                store.append_journal(id, &batches)?;
                 self.request_tile_sync(store)
             }
             (Phase::SyncingTiles { end }, Reply::Synced(synced)) => {
@@ -642,6 +952,11 @@ impl RecoveryWriter {
                 self.durable = Some(offset);
                 self.flushes += 1;
                 self.phase = Phase::Idle;
+                // Settled before the next flush cuts the journals: a stroke whose pen-down this
+                // flush holds has batches only in later flushes.
+                if let Some(flight) = self.flight.take() {
+                    store.pen_down_settled(flight.id, PenDown::At(offset));
+                }
                 match self.queued {
                     Some(at) => self.start(store, at),
                     None => Ok(()),
@@ -693,6 +1008,12 @@ impl RecoveryWriter {
     ) -> Result<(), RecoveryError> {
         if let Err(e) = &outcome {
             store.drop_cut();
+            // A cut whose batches were appended is noted written already: only one still in
+            // flight goes, for the next flush to write again.
+            store.drop_journal_cut();
+            // The flush in flight and the one queued behind it hold no pen-down surface now.
+            store.pen_downs_abandoned();
+            self.flight = None;
             self.queued = None;
             self.unconfirmed = true;
             self.phase = match (self.phase, e) {
@@ -709,6 +1030,22 @@ impl RecoveryWriter {
 /// Test-only controls.
 #[cfg(test)]
 impl RecoveryWriter {
+    /// Holds the writer thread back before it takes its next request, or lets it go.
+    ///
+    /// While it is held, a flush stays where the owner left it, with no reply to advance it,
+    /// however the threads are scheduled: a trigger then meets the flush in flight and queues
+    /// the next one. Dropping the writer lets the thread go.
+    pub(crate) fn pause(&self, paused: bool) {
+        self.hooks.pause(|pause| pause.all = paused);
+    }
+
+    /// Holds the writer thread back before it takes its next sync, or lets it go: a flush
+    /// encodes, then stays in its tile sync once the owner has appended its records, whatever
+    /// the owner polls.
+    pub(crate) fn pause_syncs(&self, paused: bool) {
+        self.hooks.pause(|pause| pause.syncs = paused);
+    }
+
     /// Lets the writer thread's next `pass` syncs run, then makes the `fail` after them fail
     /// with an I/O error.
     pub(crate) fn fail_syncs(&self, pass: usize, fail: usize) {
@@ -722,20 +1059,24 @@ impl RecoveryWriter {
         self.hooks.failing_encodes.store(fail, Ordering::SeqCst);
     }
 
-    /// Holds the writer thread back before it takes its next request, or lets it go.
-    ///
-    /// While it is held, a flush stays where the owner left it, with no reply to advance it,
-    /// however the threads are scheduled: a trigger then meets the flush in flight and queues
-    /// the next one. Dropping the writer lets the thread go.
-    pub(crate) fn pause(&self, paused: bool) {
-        self.hooks.pause(paused);
+    /// Makes the writer thread's next `fail` encodes of dab batches fail, as
+    /// [`RecoveryWriter::fail_encodes`] does for tiles.
+    pub(crate) fn fail_batch_encodes(&self, fail: usize) {
+        self.hooks
+            .failing_batch_encodes
+            .store(fail, Ordering::SeqCst);
+    }
+
+    /// The tiles each flush's snapshot so far copied, in the order taken.
+    pub(crate) fn copied(&self) -> &[Vec<TileKey>] {
+        &self.copied
     }
 
     /// Stops the writer thread as a panic would: its channel closes and the thread is joined, so
     /// the next request finds it gone.
     pub(crate) fn stop_thread(&mut self) {
         drop(self.requests.take());
-        self.hooks.pause(false);
+        self.hooks.pause(|pause| *pause = Pause::default());
         if let Some(thread) = self.thread.take() {
             drop(thread.join());
         }
@@ -790,8 +1131,8 @@ impl Drop for RecoveryWriter {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         drop(self.requests.take());
-        #[cfg(test)]
-        self.hooks.pause(false);
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.hooks.pause(|pause| *pause = Pause::default());
         if let Some(thread) = self.thread.take() {
             // A thread that panicked has nothing left to clean up; its panic was reported on
             // its own thread.
@@ -809,7 +1150,7 @@ struct Worker {
     /// Set when the owner drops the writer.
     stop: Arc<AtomicBool>,
     /// Test hooks shared with the owner.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     hooks: Arc<Hooks>,
 }
 
@@ -818,22 +1159,26 @@ impl Worker {
     /// listening.
     fn run(self) {
         while let Ok(request) = self.requests.recv() {
-            #[cfg(test)]
-            self.hooks.wait_while_paused();
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.hooks
+                .wait_while_paused(matches!(request, Request::Sync(_)));
             let reply = match request {
-                Request::Encode(snapshots) => {
+                Request::Encode(snapshots, batches) => {
                     let encoded = self.encode(&snapshots);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     self.hooks.dropped(&snapshots);
                     drop(snapshots);
-                    match encoded {
-                        Some((framed, broken)) => Reply::Encoded(framed, broken),
-                        None => return,
-                    }
+                    let Some((framed, broken)) = encoded else {
+                        return;
+                    };
+                    let Some(framed_batches) = self.frame_batches(&batches) else {
+                        return;
+                    };
+                    Reply::Encoded(framed, broken, framed_batches)
                 }
                 Request::Sync(syncer) => Reply::Synced(sync(
                     &syncer,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     &self.hooks,
                 )),
             };
@@ -854,7 +1199,7 @@ impl Worker {
             }
             let encoded =
                 frame_displacement(snapshot.key, snapshot.op, snapshot.stamp, &snapshot.slot);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let encoded = if self.hooks.encode_fails() {
                 Err(io::Error::other("a failing encode, for the test").into())
             } else {
@@ -867,6 +1212,37 @@ impl Worker {
         }
         Some((framed, broken))
     }
+
+    /// Frames every batch as a dab-batch record, in order, or says why one didn't encode;
+    /// `None` if the owner stopped the writer part-way.
+    fn frame_batches(&self, batches: &[DabBatch]) -> Option<Result<Vec<Vec<u8>>, FileError>> {
+        let mut framed = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let encoded = frame_batch(batch);
+            #[cfg(any(test, feature = "test-hooks"))]
+            let encoded = if self.hooks.batch_encode_fails() {
+                Err(io::Error::other("a failing batch encode, for the test").into())
+            } else {
+                encoded
+            };
+            match encoded {
+                Ok(record) => framed.push(record),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(framed))
+    }
+}
+
+/// The working file's latest save point, as a pen-down: where a stroke's surface is when every
+/// edit is in the file and named by it, the file's base before its first.
+fn latest_save_point(store: &TileStore) -> PenDown {
+    store
+        .working_last_save_point()
+        .map_or(PenDown::Base, PenDown::At)
 }
 
 /// Syncs the file `syncer` names, or (in tests) fails if `hooks` says to.
@@ -874,8 +1250,11 @@ impl Worker {
 /// # Errors
 ///
 /// As [`FileSyncer::sync_data`].
-fn sync(syncer: &FileSyncer, #[cfg(test)] hooks: &Hooks) -> Result<(), FileError> {
-    #[cfg(test)]
+fn sync(
+    syncer: &FileSyncer,
+    #[cfg(any(test, feature = "test-hooks"))] hooks: &Hooks,
+) -> Result<(), FileError> {
+    #[cfg(any(test, feature = "test-hooks"))]
     if hooks.sync_fails() {
         return Err(io::Error::other("a failing sync, for the test").into());
     }

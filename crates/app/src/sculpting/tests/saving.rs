@@ -10,7 +10,7 @@ use crate::frame::{CloseAnswer, UiKey, WindowRequest};
 use crate::saving::{SaveStep, Stage};
 
 /// Where the tests' projects are saved in `dir`.
-fn path_in(dir: &TestDir) -> PathBuf {
+pub(super) fn path_in(dir: &TestDir) -> PathBuf {
     dir.path().join("p.bcrf")
 }
 
@@ -44,7 +44,7 @@ fn close_out(owner: &mut Owner<Sculpting, NoUploads>) {
 }
 
 /// Runs the save under way as the window's passes do, a step and then a frame, until it ends.
-fn finish_save(owner: &mut Owner<Sculpting, NoUploads>) {
+pub(super) fn finish_save(owner: &mut Owner<Sculpting, NoUploads>) {
     let mut passes = 0;
     while owner.save_stage().is_some() {
         if owner.save_step() == SaveStep::Waiting {
@@ -85,7 +85,7 @@ fn save_points(dir: &TestDir) -> usize {
 }
 
 /// The files in `dir`'s recovery directory.
-fn recovery_files(dir: &TestDir) -> usize {
+pub(super) fn recovery_files(dir: &TestDir) -> usize {
     let found = std::fs::read_dir(dir.path().join("recovery")).expect("the directory");
     found.count()
 }
@@ -995,12 +995,8 @@ fn discard_during_a_save_leaves_what_the_project_file_holds() {
 fn discard_in_a_saves_landing_with_an_op_open() {
     let dir = TestDir::new();
     let mut owner = holding_everything(&dir);
-    let open = owner
-        .brush()
-        .stroke
-        .as_ref()
-        .is_some_and(|stroke| stroke.op.is_some());
-    assert!(open, "an op is open");
+    // The store's stroke is open, from the `Down`: its journal takes dabs.
+    assert!(owner.project().journal_placed(&[]).is_ok(), "an op is open");
     owner.request_save(Instant::now());
     let saved = tiles_on_disk(&dir);
     owner.discard().expect("discarded");
@@ -1121,4 +1117,134 @@ fn dabs_dropped_under_the_bar_stop_the_exit() {
     let title = owner.title_change().expect("it says so");
     assert!(title.contains("save failed"), "{title}");
     owner.close().expect("closed");
+}
+
+/// A saved project with a backlog: every dab of a stroke shown, none landed.
+///
+/// The project is in a directory of its own, the stroke to and fro `passes` times, its pen lifted,
+/// drawn with a brush that lands a dab at a time from `epoch`.
+fn backlogged(passes: u32, epoch: Instant) -> (TestDir, Owner<Sculpting, NoUploads>) {
+    backlogged_in(TestDir::new(), passes, epoch)
+}
+
+/// [`backlogged`], its project in `dir`.
+pub(super) fn backlogged_in(
+    dir: TestDir,
+    passes: u32,
+    epoch: Instant,
+) -> (TestDir, Owner<Sculpting, NoUploads>) {
+    let mut project = saved_project(&dir);
+    // As the app tells every project it opens: a restore reads the journal's rows only so.
+    project.set_dab_format(stroke::DAB_FORMAT);
+    let mut owner = owner_of(
+        project,
+        |project| {
+            Sculpting::new(project)
+                .with_cost(DabCost::one_at_a_time())
+                .with_epoch(epoch)
+        },
+        setup(),
+    );
+    run(&mut owner, 10_000);
+    let mut pen = to_and_fro(passes);
+    pen.push(sample(Phase::Up, ACROSS.0, 0.0));
+    queue(&mut owner, pen);
+    run(&mut owner, 1);
+    (dir, owner)
+}
+
+/// Save on the close bar with a large backlog: the window is asked to go before any dab lands.
+///
+/// The journal is durable by then, and the finisher's file is a waited save's, bit for bit: both
+/// land the same dabs live, from the same pen-down surface, and only their batches differ, which
+/// the landed bits never depend on.
+///
+/// In process, as the binary can't build a backlog on a small project. The time from Save to the
+/// window's request to go ([`WindowRequest::Finish`]), which ends its event loop, is the disk's
+/// (a flush's syncs): printed, and bounded here only loosely, as the tracked measurement holds its
+/// 100 ms aim.
+#[test]
+fn save_on_a_large_backlog_lets_the_window_go_before_any_dab_lands() {
+    const PASSES: u32 = 512;
+    let epoch = Instant::now();
+    let (dir, mut owner) = backlogged(PASSES, epoch);
+    let backlog = owner.landing();
+    assert!(backlog >= 4_000, "{backlog} dabs to land");
+    assert_eq!(owner.ask_close(Instant::now()), CloseAnswer::Asked);
+    let saved = Instant::now();
+    assert!(owner.key(UiKey::Enter, saved), "Save");
+    let mut asked = None;
+    while asked.is_none() {
+        if owner.save_step() == SaveStep::Waiting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run(&mut owner, 1);
+        asked = owner.take_request();
+        assert!(saved.elapsed() < Duration::from_secs(60), "it ends");
+    }
+    let took = saved.elapsed();
+    assert_eq!(asked, Some(WindowRequest::Finish));
+    assert!(took < Duration::from_secs(5), "{took:?} from Save");
+    assert_eq!(owner.landing(), backlog, "nothing waited for the landing");
+    assert!(owner.project().flushed(), "every dab placed is durable");
+    // The app's own cost model from here: the test's lands a dab a batch.
+    owner.brush_mut().cost = DabCost::default();
+    let finishing = Instant::now();
+    owner
+        .finish_unseen(|summary, body| panic!("{summary}: {body}"))
+        .expect("finished");
+    let finished = finishing.elapsed();
+    assert_eq!(recovery_files(&dir), 0, "saved, the recovery file gone");
+
+    let (waited_dir, mut waited) = backlogged(PASSES, epoch);
+    waited.brush_mut().cost = DabCost::default();
+    waited.request_save(Instant::now());
+    let waiting = Instant::now();
+    finish_save(&mut waited);
+    let in_window = waiting.elapsed();
+    waited.close().expect("closed");
+    println!(
+        "{backlog} dabs: Save to Finish {took:?}; finisher {finished:?}, waited {in_window:?}"
+    );
+    assert_eq!(
+        tiles_on_disk(&dir),
+        tiles_on_disk(&waited_dir),
+        "bit for bit"
+    );
+}
+
+/// A stroke waiting behind the landing is pen samples, not journalled dabs, so no journal holds it:
+/// Save waits in the window until both strokes are saved, and never lets the window go first.
+#[test]
+fn a_stroke_waiting_behind_the_landing_keeps_the_window_until_it_is_saved() {
+    let dir = TestDir::new();
+    let mut owner = slow_owner(&dir);
+    run(&mut owner, 10_000);
+    queue(&mut owner, stroke(ACROSS, 12));
+    run(&mut owner, 1);
+    queue(&mut owner, stroke(((150.0, 80.0), (170.0, 120.0)), 6));
+    run(&mut owner, 1);
+    assert!(
+        !owner.brush().deferred.is_empty(),
+        "the second waits, whole"
+    );
+    assert!(!owner.brush().pen_down(), "its pen has lifted");
+    let now = Instant::now();
+    assert_eq!(owner.ask_close(now), CloseAnswer::Asked);
+    assert!(owner.key(UiKey::Enter, now), "Save");
+    let began = Instant::now();
+    let mut asked = None;
+    while asked.is_none() {
+        if owner.save_step() == SaveStep::Waiting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run(&mut owner, 1);
+        asked = owner.take_request();
+        assert!(began.elapsed() < Duration::from_secs(60), "it ends");
+    }
+    assert_eq!(asked, Some(WindowRequest::Exit), "saved in the window");
+    assert_eq!(owner.landing(), 0, "both landed first");
+    owner.close().expect("closed");
+    assert_eq!(records_on_disk(&dir), 2, "both strokes");
+    assert_eq!(recovery_files(&dir), 0, "nothing unsaved");
 }

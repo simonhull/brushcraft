@@ -30,6 +30,7 @@ use self::format::{
     index_payload, leading_bytes, load_chain, mesh_record, read_exact, read_index, read_leading,
     read_save_point, scan_heads, tile_payload, tile_record, upgrade_header,
 };
+use self::journal_io::batch_locs;
 use self::lock::{Access, Lock, LockedFile, open_locked, open_readable, open_writable};
 use self::reader::read_displacement_at;
 use self::stroke_io::{read_stroke_at, stroke_locs};
@@ -49,6 +50,7 @@ mod compact;
 mod display_io;
 mod error;
 mod format;
+mod journal_io;
 mod lock;
 mod reader;
 mod stroke_io;
@@ -63,6 +65,7 @@ pub use error::FileError;
 #[cfg(any(feature = "fuzzing", test))]
 pub(crate) use format::HEADER_LEN;
 pub use format::{MAX_MESH_RAW, MAX_RAW};
+pub(crate) use journal_io::frame_batch;
 pub(crate) use lock::open_regular;
 pub(crate) use reader::{FileReader, FileSyncer, FramedTile, ReadScratch, frame_displacement};
 pub(crate) use stroke_io::frame_stroke;
@@ -143,6 +146,10 @@ impl Name {
 /// Records of one kind, by the key of their tile, in key order.
 type Records = Vec<(TileKey, Loc)>;
 
+/// Tiles changed since an earlier save point, in key order, each with its record there, if it
+/// had one ([`ProjectFile::tiles_changed_since`]).
+pub(crate) type Changed = Vec<(TileKey, Option<Loc>)>;
+
 /// Splits a map keyed by [`Name`] into its tile records and its bounds records, each in key
 /// order.
 ///
@@ -214,6 +221,9 @@ struct SavedState {
     /// Each stroke record it holds, by offset: every one before its Index in the file (no Index
     /// names them, see [`crate::stroke_record`]).
     strokes: SharedMap<u64, Loc>,
+    /// Each dab batch it holds, by offset: every one before its Index in the file (no Index
+    /// names them, see [`crate::journal`]).
+    batches: SharedMap<u64, Loc>,
     /// The save point it was derived from by putting entries in, never taking one out; `None`
     /// for one loaded from the file, or the file's first. With the file it was derived in, this
     /// proves the save point holds every record its parent does (see [`BaseFile::extends`]).
@@ -222,23 +232,60 @@ struct SavedState {
 
 impl SavedState {
     /// The save point at `offset`, with head op `head`, whose live records are `live` and
-    /// whose stroke records are `strokes`, in file order: loaded from the file, with no parent.
-    fn loaded(
-        offset: u64,
-        head: Option<OpId>,
-        live: &BTreeMap<Name, Loc>,
-        strokes: impl IntoIterator<Item = Loc>,
-    ) -> Self {
+    /// whose stroke records and dab batches are `records`: loaded from the file, with no parent.
+    fn loaded(offset: u64, head: Option<OpId>, live: &BTreeMap<Name, Loc>, records: Held) -> Self {
         let (tiles, bounds) = split_names(live);
         Self {
             offset,
             head,
             tiles: SharedMap::from_sorted(tiles),
             bounds: SharedMap::from_sorted(bounds),
-            strokes: SharedMap::from_sorted(strokes.into_iter().map(|loc| (loc.offset, loc))),
+            strokes: by_offset(records.strokes),
+            batches: by_offset(records.batches),
             parent: None,
         }
     }
+}
+
+/// The records a save point holds without its Index naming them, each in file order: every
+/// stroke record and dab batch before the Index.
+#[derive(Debug, Default)]
+struct Held {
+    /// The stroke records (see [`crate::stroke_record`]).
+    strokes: Vec<Loc>,
+    /// The dab batches (see [`crate::journal`]).
+    batches: Vec<Loc>,
+}
+
+impl Held {
+    /// The stroke records and dab batches of `heads`, the heads of every record before an Index.
+    fn of(heads: &[(u64, Head)]) -> Self {
+        Self {
+            strokes: stroke_locs(heads).collect(),
+            batches: batch_locs(heads).collect(),
+        }
+    }
+
+    /// The stroke records of `latest`, the latest save point, before `index`, the offset of an
+    /// Index at or before its own: the ones that Index's save point holds. No batch: this is for
+    /// a base, which a store reads tiles and copies stroke records through, while a journal is
+    /// read from the recovery file it is in, never through a base.
+    fn strokes_before(latest: &SavedState, index: u64) -> Self {
+        let strokes = latest
+            .strokes
+            .iter()
+            .map(|(_, &loc)| loc)
+            .take_while(|loc| loc.offset < index);
+        Self {
+            strokes: strokes.collect(),
+            batches: Vec::new(),
+        }
+    }
+}
+
+/// `locs`, in file order, keyed by their offsets.
+fn by_offset(locs: Vec<Loc>) -> SharedMap<u64, Loc> {
+    SharedMap::from_sorted(locs.into_iter().map(|loc| (loc.offset, loc)))
 }
 
 /// An Index appended but not yet the latest save point: what [`ProjectFile::commit_index`]
@@ -302,6 +349,9 @@ pub struct ProjectFile {
     /// records' op fields the first time a stroke record is appended, never on open; `None`
     /// until then.
     stroke_ops: Option<BTreeSet<u64>>,
+    /// The dab batches appended since the last save point, in file order: the next one holds
+    /// them, as it holds every record before it (see [`crate::journal`]).
+    batches: Vec<Loc>,
     /// The latest save point, the parent of the next one; `None` until the first save (see the
     /// invariant on `live`).
     saved: Option<SavedState>,
@@ -321,7 +371,8 @@ pub struct ProjectFile {
     #[cfg(test)]
     skew_derivation: bool,
     /// Makes the next [`ProjectFile::save`] fail with an I/O error after its records' sync,
-    /// before its Index: for tests of a save made again.
+    /// before its Index, or the next [`ProjectFile::write_save_point`] before it writes anything:
+    /// for tests of a save, or a flush, made again.
     #[cfg(test)]
     fail_next_save: bool,
 }
@@ -496,6 +547,7 @@ impl ProjectFile {
             pending: BTreeMap::new(),
             strokes: Vec::new(),
             stroke_ops: None,
+            batches: Vec::new(),
             saved: None,
             deltas: 0,
             head: None,
@@ -611,6 +663,7 @@ impl ProjectFile {
             pending: BTreeMap::new(),
             strokes: Vec::new(),
             stroke_ops: None,
+            batches: Vec::new(),
             saved: None,
             deltas: 0,
             head: None,
@@ -688,10 +741,10 @@ impl ProjectFile {
         let chain = load_chain(&file, index_offset, len)?.ok_or(FileError::Damaged {
             offset: index_offset,
         })?;
-        // The stroke records the save point holds: every one before its Index. Only their heads
-        // are read, as on any open.
+        // The stroke records and dab batches the save point holds: every one before its Index.
+        // Only their heads are read, as on any open.
         let before = scan_heads(&file, leading.end, index_offset)?;
-        let saved = SavedState::loaded(index_offset, chain.head, &chain.live, stroke_locs(&before));
+        let saved = SavedState::loaded(index_offset, chain.head, &chain.live, Held::of(&before));
         Ok(Self {
             meta: leading.meta,
             mesh: leading.mesh,
@@ -702,6 +755,7 @@ impl ProjectFile {
             pending: BTreeMap::new(),
             strokes: Vec::new(),
             stroke_ops: None,
+            batches: Vec::new(),
             saved: Some(saved),
             deltas: chain.deltas,
             head: chain.head,
@@ -755,7 +809,7 @@ impl ProjectFile {
                     offset,
                     chain.head,
                     &chain.live,
-                    stroke_locs(before),
+                    Held::of(before),
                 ));
                 self.live = chain.live;
                 self.deltas = chain.deltas;
@@ -933,6 +987,12 @@ impl ProjectFile {
     /// every record's latest location, so nothing is lost.
     pub(crate) fn drop_cut(&mut self) {
         self.cut = None;
+    }
+
+    /// The offset of the latest save point's Index, the parent of the next; `None` before the
+    /// file's first.
+    pub(crate) fn last_save_point(&self) -> Option<u64> {
+        self.last_index()
     }
 
     /// Where the last record the next save point names ends: with a cut open, the end of the
@@ -1168,15 +1228,13 @@ impl ProjectFile {
             return Ok(None);
         }
         // Every save point of the chain is at or before the latest, which holds every stroke
-        // record before it: this one's are those before its Index.
-        let strokes = self.saved.iter().flat_map(|latest| {
-            latest
-                .strokes
-                .iter()
-                .map(|(_, &loc)| loc)
-                .take_while(|loc| loc.offset < point.offset)
-        });
-        let saved = SavedState::loaded(point.offset, chain.head, &chain.live, strokes);
+        // record before it: this one's are those before its Index. A base needs no batches.
+        let held = self
+            .saved
+            .as_ref()
+            .map(|latest| Held::strokes_before(latest, point.offset))
+            .unwrap_or_default();
+        let saved = SavedState::loaded(point.offset, chain.head, &chain.live, held);
         Ok(Some(BaseFile {
             reader: self.reader(),
             locations: saved.tiles,
@@ -1189,6 +1247,65 @@ impl ProjectFile {
         }))
     }
 
+    /// The tiles whose records differ between the save point at `earlier` and the latest one,
+    /// in key order, each with its record at `earlier` (`None` where it had none there, and
+    /// reads what lies under the file): what a stroke begun at `earlier` changed, and where the
+    /// tiles were as it found them (see [`crate::journal`]). `earlier` is `None` for the state
+    /// the file starts from, before its first save point, which holds no record.
+    ///
+    /// Only the tiles a stroke keeps pen-down shapes of are listed
+    /// ([`crate::tiles::keeps_pen_down`]), never display tiles. Records written since the latest
+    /// save point are left out: the latest save point is the state compared.
+    ///
+    /// `Ok(None)` if `earlier` isn't a save point of the latest one's chain, or the file has no
+    /// save point at all.
+    ///
+    /// The cost is a walk of the chain's Indexes and the load of `earlier`'s state, as
+    /// [`ProjectFile::open_at`] loads it, then one pass over both states' tiles, in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Damaged`] if an Index of the chain is; [`FileError::Io`].
+    pub(crate) fn tiles_changed_since(
+        &self,
+        earlier: Option<u64>,
+    ) -> Result<Option<Changed>, FileError> {
+        let Some(latest) = self.saved.as_ref() else {
+            return Ok(None);
+        };
+        let before: BTreeMap<TileKey, Loc> = match earlier {
+            None => BTreeMap::new(),
+            Some(offset) => {
+                if !self.save_points()?.contains(&offset) {
+                    return Ok(None);
+                }
+                let len = self.file.metadata()?.len();
+                let chain =
+                    load_chain(&self.file, offset, len)?.ok_or(FileError::Damaged { offset })?;
+                let tiles = chain.live.into_iter().filter_map(|(name, loc)| match name {
+                    Name::Tile(key) => Some((key, loc)),
+                    Name::Bounds(_) => None,
+                });
+                tiles.collect()
+            }
+        };
+        let gone = before
+            .iter()
+            .filter(|&(key, loc)| latest.tiles.get(key) != Some(loc))
+            .map(|(&key, &loc)| (key, Some(loc)));
+        let new = latest
+            .tiles
+            .iter()
+            .filter(|(key, _)| !before.contains_key(key))
+            .map(|(&key, _)| (key, None));
+        let mut changed: Changed = gone
+            .chain(new)
+            .filter(|(key, _)| crate::tiles::keeps_pen_down(key))
+            .collect();
+        changed.sort_unstable_by_key(|&(key, _)| key);
+        Ok(Some(changed))
+    }
+
     /// `key`'s latest record, framing included, after checking that it verifies and is a tile
     /// of `key`; `None` if the tile is absent. For [`ProjectFile::append_copy`] into another
     /// file.
@@ -1198,14 +1315,27 @@ impl ProjectFile {
     /// [`FileError::Damaged`] if the record fails its checksum or isn't a tile of `key`;
     /// [`FileError::Io`].
     pub(crate) fn read_tile_record(&self, key: &TileKey) -> Result<Option<Vec<u8>>, FileError> {
+        Ok(self.read_tile_record_op(key)?.map(|(raw, _)| raw))
+    }
+
+    /// `key`'s latest record, as [`ProjectFile::read_tile_record`] gives it, with the op it
+    /// carries: for a roll-over, which tells the tiles a stroke changed by it.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectFile::read_tile_record`].
+    pub(crate) fn read_tile_record_op(
+        &self,
+        key: &TileKey,
+    ) -> Result<Option<(Vec<u8>, OpId)>, FileError> {
         let Some(Loc { offset, len }) = self.locate(key) else {
             return Ok(None);
         };
         let raw = self.read_record(offset, len)?;
-        if tile_record(&raw, key).is_none() {
-            return Err(FileError::Damaged { offset });
-        }
-        Ok(Some(raw))
+        let op = tile_record(&raw, key)
+            .ok_or(FileError::Damaged { offset })?
+            .op;
+        Ok(Some((raw, op)))
     }
 
     /// Appends a copy of every tile and every bound `base` holds, each record as it is (not
@@ -1488,6 +1618,10 @@ impl ProjectFile {
         if self.access == Access::ReadOnly {
             return Err(FileError::ReadOnly);
         }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_save) {
+            return Err(io::Error::other("a save point failing, for the test").into());
+        }
         let appended = self.append_index()?;
         Ok(self.commit_index(appended))
     }
@@ -1623,12 +1757,21 @@ impl ProjectFile {
             .map(|saved| saved.strokes.clone())
             .unwrap_or_default()
             .with(new_strokes);
+        // So is every batch.
+        let new_batches = self.batches.drain(..).map(|batch| (batch.offset, batch));
+        let batches = self
+            .saved
+            .as_ref()
+            .map(|saved| saved.batches.clone())
+            .unwrap_or_default()
+            .with(new_batches);
         self.saved = Some(SavedState {
             offset: loc.offset,
             head,
             tiles,
             bounds,
             strokes,
+            batches,
             parent,
         });
         self.deltas = match coverage {
@@ -1653,10 +1796,10 @@ impl ProjectFile {
         self.saved.as_ref().map(|saved| saved.offset)
     }
 
-    /// Whether records (tiles, bounds or strokes) have been written since the last save point
-    /// (or, before the first, at all): what the next save point would hold.
+    /// Whether records (tiles, bounds, strokes or dab batches) have been written since the last
+    /// save point (or, before the first, at all): what the next save point would hold.
     pub(crate) fn has_unsaved_records(&self) -> bool {
-        !self.pending.is_empty() || !self.strokes.is_empty()
+        !self.pending.is_empty() || !self.strokes.is_empty() || !self.batches.is_empty()
     }
 
     /// A handle that syncs this file from another thread while it stays open (see
@@ -1807,8 +1950,7 @@ impl ProjectFile {
             .expect("a save point just written loads");
         let leading = read_leading(&self.file, len, None).unwrap();
         let before = scan_heads(&self.file, leading.end, saved.offset).unwrap();
-        let rebuilt =
-            SavedState::loaded(saved.offset, chain.head, &chain.live, stroke_locs(&before));
+        let rebuilt = SavedState::loaded(saved.offset, chain.head, &chain.live, Held::of(&before));
         assert!(
             saved.tiles.same_entries(&rebuilt.tiles),
             "the derived save point's tiles differ from its chain's"
@@ -1820,6 +1962,10 @@ impl ProjectFile {
         assert!(
             saved.strokes.same_entries(&rebuilt.strokes),
             "the derived save point's stroke records differ from the file's"
+        );
+        assert!(
+            saved.batches.same_entries(&rebuilt.batches),
+            "the derived save point's dab batches differ from the file's"
         );
         assert_eq!(saved.head, rebuilt.head, "the derived save point's head");
     }
@@ -1864,7 +2010,8 @@ impl ProjectFile {
         );
     }
 
-    /// Makes the next [`ProjectFile::save`] fail after syncing its records, before its Index.
+    /// Makes the next [`ProjectFile::save`] fail after syncing its records, before its Index, or
+    /// the next [`ProjectFile::write_save_point`] before it writes anything.
     pub(crate) const fn fail_next_save(&mut self) {
         self.fail_next_save = true;
     }

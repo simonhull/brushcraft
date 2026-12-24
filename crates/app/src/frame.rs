@@ -107,7 +107,32 @@
 //! come since it was asked for. One loop ends, [`Owner::close_for_reopen`], and another takes over
 //! ([`Owner::go_on_from`]): what the user has set up and what the run has counted go across
 //! ([`Carried`]), and what belongs to the project stays behind.
+//!
+//! **Save on the close bar while dabs are still landing** (the dab journal spec, "Closing") doesn't
+//! wait for the landing. The save begins as any, but its landing holds back while the project
+//! flushes ([`Project::request_flush`]); once every dab placed is in a durable save point of the
+//! recovery file ([`Project::flushed`], milliseconds), the window is asked to go
+//! ([`WindowRequest::Finish`]), and the process **finishes unseen** after it
+//! ([`Owner::finish_unseen_unless`]): it lands in full batches with no frames, ticking the project
+//! between them so a kill loses about a second, writes the save, and removes the recovery file. A
+//! failure keeps the recovery file and is said in a desktop notification. That needs a brush that
+//! journals its dabs ([`Brush::journals`]) and a recovery file that guards the work, the open
+//! stroke's journal among it ([`Project::open_stroke_restorable`]); otherwise, or after Cancel, the
+//! window waits for the save as for any.
+//!
+//! **A finisher can be asked to stop** ([`Owner::finish_unseen_unless`]): reopening the project
+//! takes over from it ([`crate::takeover`]). Before each batch, its recovery writer just tended, it
+//! looks whether it has been asked; once it has, it lands nothing more, flushes, waits up to
+//! [`finish::STOP_FLUSH_LIMIT`] for that save point to be durable, and closes the project keeping
+//! the recovery file, which releases both locks. The journal holds every dab placed and the count
+//! landed at that cut, so the opener restores the stroke and lands the rest. Nothing is saved and
+//! nobody is notified ([`Finished::Stopped`]). A flush that can't be made durable (crash
+//! protection paused, the writer failed, the disk stalled past the limit), or a close that fails,
+//! leaves the recovery file at its last durable save point, as a crash would; the stop says so,
+//! and the caller says it on stderr. The finisher looks only between batches: a stop asked during
+//! a batch, or during the save that follows the landing, waits for it.
 
+mod finish;
 pub(crate) mod schedule;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,14 +149,15 @@ use render::surface::{Presentation, Size};
 use render::upload::FrameUploads;
 use render::{DrawTimes, Look, Outcome, SceneView, aa};
 use store::{
-    CacheError, Drained, JobsReport, Project, ProjectError, Protection, RecoveryCandidate,
-    RecoveryError, SaveAhead, SaveOutcome, SpatialIndex, StaleCursor, TileStore,
+    CacheError, Drained, JobsReport, OpenStroke, Project, ProjectError, Protection,
+    RecoveryCandidate, RecoveryError, SaveAhead, SaveOutcome, SpatialIndex, StaleCursor, TileStore,
 };
 use ui::{Blend, UiFrame};
 
+pub(crate) use self::finish::Finished;
 use self::schedule::{Next, Reason, Reasons, Scheduler, StrokePacing, UPKEEP_INTERVAL};
 use crate::camera::{Arcball, Boundary, Camera, Pixel};
-use crate::dialogs::{Action, Claim, Dialogs, Facts};
+use crate::dialogs::{Action, Claim, Dialogs, Facts, LastStroke};
 use crate::navigate::{Button, Input, Navigator};
 use crate::overlay::{self, Snapshot};
 use crate::pen::{PenFrame, PenNavigation, PenRouter, PenSample, PenStatus, Route};
@@ -176,6 +202,9 @@ impl Drawing<'_> {
     /// Every tile drawn: for a brush with no renderer to ask (the tests', and routing, which
     /// makes no preview).
     pub(crate) const ALL: Drawing<'static> = Drawing(&|_| true);
+    /// No tile drawn: for a brush landing with no renderer at all, which shows nothing ahead
+    /// ([`crate::sculpting::finish_restored`]).
+    pub(crate) const NONE: Drawing<'static> = Drawing(&|_| false);
 
     /// Whether the renderer holds or wants `key`.
     pub(crate) fn draws(&self, key: &TileKey) -> bool {
@@ -483,6 +512,19 @@ pub(crate) trait Brush {
         None
     }
 
+    /// Takes on `stroke`, the stroke a restore found still landing ([`Project::take_open_stroke`]),
+    /// before any step: resumed in the project ([`Project::resume_stroke`]), its dabs shown at
+    /// once and landing as a stroke whose pen has lifted, a new stroke waiting behind it. One it
+    /// doesn't take on is closed by the project's next stroke, its dabs not landed lost. The
+    /// context's size may be a stand-in's, before a window has one: the dabs are placed already.
+    ///
+    /// # Errors
+    ///
+    /// Why it isn't taken on. By default none is.
+    fn resume(&mut self, _context: BrushContext<'_>, _stroke: OpenStroke) -> Result<()> {
+        Err(anyhow!("this brush takes no stroke on"))
+    }
+
     /// The window was asked to close: lifts the pen of any open stroke, and has the brush land
     /// what it holds through its steps, frame by frame, with the next strokes that wait
     /// ([`Brush::landing`] counts down). The window answers meanwhile.
@@ -497,6 +539,23 @@ pub(crate) trait Brush {
     /// How many dabs the brush still holds to land, those of strokes that wait among them: what
     /// a close waits for.
     fn landing(&self) -> usize {
+        0
+    }
+
+    /// Whether every dab the brush places is journalled in the recovery file
+    /// ([`Project::journal_placed`]), so a crash keeps what hasn't landed, and the close bar's Save
+    /// can let the window go as soon as the journal is durable, the landing finishing unseen
+    /// ([`Owner::finish_unseen_unless`]). A brush that doesn't keeps the window until the save is
+    /// written. None does by default.
+    fn journals(&self) -> bool {
+        false
+    }
+
+    /// How many of the pen events a save holds the brush hasn't placed as dabs yet: a stroke
+    /// waiting behind the one landing, held as raw samples. They aren't in the journal until they
+    /// are placed, so the window can't go before the save is written while any is left
+    /// ([`Owner::finish_unseen_unless`]). None by default.
+    fn unplaced_for_save(&self) -> usize {
         0
     }
 
@@ -932,6 +991,23 @@ enum AfterSave {
     /// It exits: Save on the close bar, or a close during a save. Cancelling takes that back, and
     /// the save carries on, harmless.
     Exit,
+    /// It exits before the save is written, which finishes unseen
+    /// ([`Owner::finish_unseen_unless`]).
+    ///
+    /// The close bar's Save while dabs still land: the window goes once every dab placed is in a
+    /// durable save point of the recovery file (the dab journal spec, "Closing"). Cancelling takes
+    /// that back as for [`AfterSave::Exit`], and the save goes on in the window.
+    Unseen(Unseen),
+}
+
+/// How far a save the window goes before has got ([`AfterSave::Unseen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unseen {
+    /// Its landing waits while the recovery file takes the journal: a flush was asked for, and the
+    /// window goes as soon as [`Project::flushed`] says it is durable.
+    Flushing,
+    /// It was durable: the window was asked to go ([`WindowRequest::Finish`]).
+    Asked,
 }
 
 /// How the recovery file came to fall short of the edits.
@@ -978,6 +1054,10 @@ pub(crate) enum CloseAnswer {
 pub(crate) enum WindowRequest {
     /// Close: everything is saved.
     Exit,
+    /// Close at once, the save under way finishing with no window
+    /// ([`Owner::finish_unseen_unless`]): every dab placed is in a durable save point of the
+    /// recovery file.
+    Finish,
     /// Close, dropping what isn't saved: the user said so on the close bar.
     ExitDiscarding,
     /// Swap this project in for the one open.
@@ -1261,6 +1341,9 @@ pub(crate) struct Owner<B: Brush, U: Uploads> {
     /// A recovery file set aside by Use last save: removed by a stroke or a save, which end the
     /// way back to it, and only then.
     kept_recovery: Option<PathBuf>,
+    /// What became of the stroke a restore found still landing ([`Owner::resume_stroke`]): the
+    /// restore note says if it can't be finished.
+    last_stroke: LastStroke,
     /// What the UI shows.
     dialogs: Dialogs,
 }
@@ -1493,6 +1576,7 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
             copying: None,
             since_opening: SinceOpening::Untouched,
             kept_recovery: None,
+            last_stroke: LastStroke::Whole,
             dialogs,
         }
     }
@@ -1700,7 +1784,9 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
             return CloseAnswer::Now;
         }
         let asked = if self.saving.stage().is_some() {
-            self.after_save = AfterSave::Exit;
+            if self.after_save == AfterSave::Stay {
+                self.after_save = AfterSave::Exit;
+            }
             if !self.dialogs.finishing() {
                 self.dialogs.finish(self.save_counts(), now);
             }
@@ -1739,10 +1825,52 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
         !self.pen_queued(now) && (guarded || !self.unsaved())
     }
 
-    /// Says at `now` what opening found.
+    /// Says at `now` what opening found, and of a restore, whether its last stroke can be
+    /// finished ([`Owner::resume_stroke`]).
     pub(crate) fn note(&mut self, note: &OpenNote, now: Instant) {
-        self.dialogs.note(note, now);
+        self.dialogs.note(note, self.last_stroke, now);
         self.scheduler.want(Reason::Overlay);
+    }
+
+    /// Hands the brush the stroke a restore found still landing, if there was one
+    /// ([`Project::take_open_stroke`], [`Brush::resume`]): before any frame, so it is on screen
+    /// in the first, and no stroke or edit can come before it. A journal the project can't use,
+    /// or a stroke the brush doesn't take on, leaves the restored tiles standing, as without a
+    /// journal: it is said on stderr, and the restore note says the last stroke couldn't be
+    /// finished ([`LastStroke::Unfinished`]). The project's next stroke closes it in the file.
+    ///
+    /// Every project the app starts on goes through here ([`crate::start`]); one not restored has
+    /// no stroke to take.
+    pub(crate) fn resume_stroke(&mut self) {
+        let Some(found) = self.project.take_open_stroke() else {
+            return;
+        };
+        let resumed = match found {
+            Ok(stroke) => {
+                // A window minimised, or not yet configured, has no size: a stand-in's does, as
+                // nothing of the stroke is placed through it.
+                let size = self.size.or_else(|| self.last_view.map(|(_, size)| size));
+                let size = size.map_or_else(crate::sculpting::unseen_view, Ok);
+                let taken = size.and_then(|size| {
+                    self.with_brush(size, |brush, context| brush.resume(context, stroke))
+                });
+                if let Err(why) = &taken {
+                    saving::log(&format!(
+                        "brushcraft: the last stroke can't be finished: {why:#}"
+                    ));
+                }
+                taken.is_ok()
+            }
+            Err(why) => {
+                let why = anyhow::Error::new(why);
+                saving::log(&format!("brushcraft: the last stroke's journal: {why:#}"));
+                false
+            }
+        };
+        if !resumed {
+            self.last_stroke = LastStroke::Unfinished;
+        }
+        self.scheduler.want(Reason::Stroke);
     }
 
     /// What the window must do next, if anything. A reopen asked for is looked at again: a stroke
@@ -1762,12 +1890,16 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
     /// Whether the project can be swapped for another: nothing has been drawn since opening, or
     /// is about to be, and no save or close is under way. A note is up only then, as a stroke
     /// puts it away, but a sample may be waiting for its frame.
+    ///
+    /// A stroke a restore found still landing doesn't hold it back: the project closing keeps its
+    /// journal at the count landed ([`Project::close`]), so reopening the recovery file restores
+    /// it again, and the user's choice can still be undone. Nothing else lands with no stroke
+    /// since opening.
     fn may_reopen(&self) -> bool {
         let drawing = self.since_opening == SinceOpening::Stroked
             || self.stroking.queued
             || self.stroke_open()
-            || self.brush.pen_down()
-            || self.landing() > 0;
+            || self.brush.pen_down();
         !drawing && self.saving.stage().is_none() && !self.closing()
     }
 
@@ -1801,9 +1933,13 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
     fn act(&mut self, action: Action, now: Instant) {
         match action {
             Action::Save => {
+                let unseen = self.may_finish_unseen(now);
                 self.request_save(now);
                 self.after_save = AfterSave::Exit;
                 self.dialogs.finish(self.save_counts(), now);
+                if unseen {
+                    self.flush_to_finish(now);
+                }
             }
             // The one way to losing work on purpose: only the close bar leads here.
             Action::DontSave if self.dialogs.asking_close() => {
@@ -1835,10 +1971,15 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
                 if failure.is_some_and(SaveFailure::of_found_work) {
                     self.act(Action::OpenCopy, now);
                 } else {
+                    let exit = self.after_retry == AfterSave::Exit;
+                    let unseen = exit && self.may_finish_unseen(now);
                     self.request_save(now);
                     self.after_save = self.after_retry;
-                    if self.after_save == AfterSave::Exit {
+                    if exit {
                         self.dialogs.finish(self.save_counts(), now);
+                    }
+                    if unseen {
+                        self.flush_to_finish(now);
                     }
                 }
             }
@@ -3492,7 +3633,7 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
             Some(Stage::Landing) => self.land_for_save(),
             Some(Stage::Writing) => self.write_save(),
         };
-        if self.after_save == AfterSave::Exit {
+        if self.after_save != AfterSave::Stay {
             self.exit_step(Instant::now());
         }
         step
@@ -3542,19 +3683,30 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
     /// told.
     fn save_failed(&mut self, error: &anyhow::Error, now: Instant) {
         self.saving.failed(error, self.closing());
-        self.after_retry = self.after_save;
+        // A retry decides afresh whether the window can go before its save is written.
+        self.after_retry = match self.after_save {
+            AfterSave::Unseen(_) => AfterSave::Exit,
+            after @ (AfterSave::Stay | AfterSave::Exit) => after,
+        };
+        let failure = self.failure_of(error);
+        self.told_drops = self.brush.drops();
+        self.tell_failure(failure, now);
+    }
+
+    /// The failed save `error` as the user hears of it: whatever the error, it owns up to any dabs
+    /// dropped that the user hasn't heard of, and says the work isn't safe if the recovery file
+    /// may lack it.
+    fn failure_of(&self, error: &anyhow::Error) -> SaveFailure {
         let work = match self.brush.dropped_since(self.told_drops) {
             Ok(()) => Work::Whole,
             Err(_) => Work::LessAStroke,
         };
-        self.told_drops = self.brush.drops();
         let failure = SaveFailure::of(error, work, &self.project.protection());
-        let failure = if self.exposed.is_some() {
+        if self.exposed.is_some() {
             failure.exposed()
         } else {
             failure
-        };
-        self.tell_failure(failure, now);
+        }
     }
 
     /// The bar says `failure` at `now`, which a close can leave on.
@@ -3601,6 +3753,9 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
         };
         if self.closing() {
             return SaveStep::Worked;
+        }
+        if let AfterSave::Unseen(unseen) = self.after_save {
+            return self.journal_step(unseen);
         }
         match self.with_brush(size, B::save_step) {
             Ok(landed) => {
@@ -3768,14 +3923,35 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
     /// As [`Brush::flush`], [`Project::save`] and [`Project::close`]; a save that failed with the
     /// window closing, or can't be made as dabs were dropped.
     pub(crate) fn close(mut self) -> Result<()> {
-        let flushed = match self.size.or_else(|| self.last_view.map(|(_, size)| size)) {
+        let flushed = self.flush_brush();
+        let saved = self.last_save(flushed.is_ok());
+        let closed = self.close_project();
+        said_too(said_too(flushed, saved), closed)
+    }
+
+    /// Has the brush apply what it still holds and end its stroke, as the project is about to
+    /// close; nothing if it never had a view to place dabs through.
+    ///
+    /// # Errors
+    ///
+    /// As [`Brush::flush`].
+    fn flush_brush(&mut self) -> Result<()> {
+        match self.size.or_else(|| self.last_view.map(|(_, size)| size)) {
             Some(size) => {
                 let flushed = self.with_brush(size, B::flush);
                 flushed.context("ending the brush's stroke")
             }
             None => Ok(()),
-        };
-        let saved = self.last_save(flushed.is_ok());
+        }
+    }
+
+    /// Leaves the feed and closes the project, keeping its recovery file only if it has edits no
+    /// save holds. A scripted run fails on what fell short of the recovery file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::close`], or what fell short of the recovery file in a scripted run.
+    fn close_project(self) -> Result<()> {
         let Self {
             mut project,
             cursor,
@@ -3786,7 +3962,7 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
         let keep = project.has_unsaved_edits();
         let closed = project.close(keep).context("closing the project");
         let protected = fell_short.map_or(Ok(()), |why| Err(anyhow!("recovery fell short: {why}")));
-        said_too(said_too(said_too(flushed, saved), closed), protected)
+        said_too(closed, protected)
     }
 
     /// Closes the project without saving: Don't save. What the brush holds is dropped, not landed,
@@ -3846,7 +4022,8 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
 
     /// Closes the project so another can take over, once the render thread has settled: the file
     /// lock goes with it. Nothing is flushed or landed, as nothing was drawn
-    /// ([`Owner::may_reopen`]), and the recovery file stays if it has edits no save holds.
+    /// ([`Owner::may_reopen`]), and the recovery file stays if it has edits no save holds, or the
+    /// journal of a stroke a restore found still landing (none of its dabs may have landed yet).
     ///
     /// # Errors
     ///
@@ -3876,6 +4053,7 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
             ..
         } = self;
         project.store().unsubscribe_stale(cursor);
+        // Dabs journalled and not landed count among them.
         let keep = project.has_unsaved_edits();
         project.close(keep).context("closing the project")?;
         Ok(Carried {
@@ -3965,6 +4143,12 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
         &self.camera
     }
 
+    /// The bar the UI shows, if any.
+    #[cfg(test)]
+    pub(crate) fn bar(&self) -> Option<ui::Bar<Action>> {
+        self.dialogs.bar()
+    }
+
     /// The brush.
     #[cfg(test)]
     pub(crate) const fn brush(&self) -> &B {
@@ -3998,6 +4182,12 @@ impl<B: Brush, U: Uploads> Owner<B, U> {
     /// The uploads seam.
     pub(crate) const fn uploads(&self) -> &U {
         &self.uploads
+    }
+
+    /// The project file saves go to, if there is one: the file a finisher holds, which names its
+    /// takeover socket ([`crate::takeover`]).
+    pub(crate) fn project_path(&self) -> Option<&std::path::Path> {
+        self.project.path()
     }
 
     /// The project.

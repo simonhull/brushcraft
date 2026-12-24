@@ -23,7 +23,7 @@
 //! does the bar saying crash protection has stopped ([`Dialogs::protection_stopped`]), which waits
 //! for a bar already asking something, and goes by itself if protection comes back.
 
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Zoned;
 use render::surface::Size;
@@ -130,6 +130,25 @@ impl Status {
     }
 }
 
+/// What became of the stroke a restore found still landing, which the restore note tells of (the
+/// dab journal spec, "Errors").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LastStroke {
+    /// None was found still landing, or one was and the brush took it on to finish: the note says
+    /// only when the work dates from.
+    #[default]
+    Whole,
+    /// One was found and can't be finished (its journal unusable, its dabs of another layout, or
+    /// the brush unable to take it on): the tiles as the restored save point holds them stand,
+    /// and the note says so ([`UNFINISHED_STROKE`]).
+    Unfinished,
+}
+
+/// The restore note's line under its time when the last stroke can't be finished
+/// ([`LastStroke::Unfinished`]).
+pub(crate) const UNFINISHED_STROKE: &str =
+    "Your last stroke couldn't be finished; the rest of your work is back.";
+
 /// What the bottom bar is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Prompt {
@@ -156,6 +175,16 @@ enum Prompt {
         /// When the work dates from, as [`said_when`] says it; `None` if the system clock can't
         /// say.
         said: Option<String>,
+        /// What became of the stroke the restore found still landing: one that can't be finished
+        /// is a detail line under `said`.
+        last: LastStroke,
+        /// When the note goes by itself.
+        until: Instant,
+    },
+    /// "Your work is saved as a copy", with [`UNFINISHED_STROKE`] under it: found work went to a
+    /// copy, saved, and its last stroke couldn't be finished. The copy is saved, so nothing is
+    /// offered but putting it away.
+    CopyUnfinished {
         /// When the note goes by itself.
         until: Instant,
     },
@@ -176,6 +205,18 @@ enum Prompt {
     /// "Crash protection has stopped: …": why, until the user answers, goes back to work, or
     /// protection comes back.
     Stopped(SaveTrouble),
+    /// "Finishing your last session": the project is held by the session before, still saving it
+    /// unseen, and the window waits to open it ([`crate::takeover`]), saying how long it has.
+    LastSession {
+        /// The whole seconds waited so far.
+        seconds: u64,
+    },
+    /// "`name` is open elsewhere": another window holds the project, and the window waits for
+    /// it to close ([`crate::takeover`]).
+    OpenElsewhere {
+        /// The project's name.
+        name: String,
+    },
 }
 
 impl Prompt {
@@ -210,12 +251,21 @@ impl Prompt {
                 let cancel = quiet("Cancel", Action::Cancel);
                 Some(Bar::new(title, vec![cancel]).with_progress(progress(*left, *from)))
             }
-            Self::Restored { said, .. } => {
+            Self::Restored { said, last, .. } => {
                 let controls = vec![quiet("Use last save instead", Action::UseLastSave)];
-                Some(detailed(
+                let bar = detailed(
                     Bar::new("Your unsaved work is back", controls),
                     said.as_deref(),
-                ))
+                );
+                Some(match last {
+                    LastStroke::Whole => bar,
+                    LastStroke::Unfinished => bar.with_detail(UNFINISHED_STROKE),
+                })
+            }
+            Self::CopyUnfinished { .. } => {
+                let controls = vec![quiet("Dismiss", Action::Dismiss)];
+                let bar = Bar::new("Your work is saved as a copy", controls);
+                Some(bar.with_detail(UNFINISHED_STROKE))
             }
             Self::EarlierVersion { said, .. } => {
                 let copy = Control {
@@ -251,6 +301,16 @@ impl Prompt {
                 let title = format!("Crash protection has stopped: {}", trouble.said());
                 let bar = Bar::new(title, controls).with_detail("Save your work when you can.");
                 Some(bar.needing_you())
+            }
+            Self::LastSession { seconds } => {
+                let (minutes, seconds) = (seconds / 60, seconds % 60);
+                let waited =
+                    format!("Your project opens once it's done. {minutes}:{seconds:02} so far.");
+                Some(Bar::new("Finishing your last session", Vec::new()).with_detail(waited))
+            }
+            Self::OpenElsewhere { name } => {
+                let bar = Bar::new(format!("{name} is open elsewhere"), Vec::new());
+                Some(bar.with_detail("It opens here once that closes."))
             }
         }
     }
@@ -517,16 +577,22 @@ impl Dialogs {
         self.show_prompt(now);
     }
 
-    /// Says what opening found; with the bar saying a failure, once that is answered.
-    pub(crate) fn note(&mut self, note: &OpenNote, now: Instant) {
+    /// Says what opening found, `last` what became of the stroke a restore found still landing (a
+    /// note of work not restored has none to tell of); with the bar saying a failure, once that
+    /// is answered.
+    pub(crate) fn note(&mut self, note: &OpenNote, last: LastStroke, now: Instant) {
         let prompt = match note {
             OpenNote::Restored { when, .. } => Prompt::Restored {
                 said: said_now(*when),
+                last,
                 until: now + Theme::GLASS.note_hold,
             },
             OpenNote::EarlierVersion { candidate } => Prompt::EarlierVersion {
                 said: said_now(candidate.modified),
                 candidate: candidate.clone(),
+            },
+            OpenNote::CopyUnfinished => Prompt::CopyUnfinished {
+                until: now + Theme::GLASS.note_hold,
             },
         };
         if self.failing() || self.says_stopped() {
@@ -540,14 +606,16 @@ impl Dialogs {
     /// When the note goes by itself, if one showing does.
     const fn note_until(&self) -> Option<Instant> {
         match self.prompt {
-            Prompt::Restored { until, .. } => Some(until),
+            Prompt::Restored { until, .. } | Prompt::CopyUnfinished { until } => Some(until),
             Prompt::None
             | Prompt::AskClose { .. }
             | Prompt::Finishing { .. }
             | Prompt::EarlierVersion { .. }
             | Prompt::Copying
             | Prompt::Failed(_)
-            | Prompt::Stopped(_) => None,
+            | Prompt::Stopped(_)
+            | Prompt::LastSession { .. }
+            | Prompt::OpenElsewhere { .. } => None,
         }
     }
 
@@ -555,7 +623,10 @@ impl Dialogs {
     pub(crate) const fn noting(&self) -> bool {
         matches!(
             self.prompt,
-            Prompt::Restored { .. } | Prompt::EarlierVersion { .. } | Prompt::Copying
+            Prompt::Restored { .. }
+                | Prompt::CopyUnfinished { .. }
+                | Prompt::EarlierVersion { .. }
+                | Prompt::Copying
         )
     }
 
@@ -579,6 +650,31 @@ impl Dialogs {
         self.prompt = Prompt::Copying;
         self.show_prompt(now);
         Some(candidate)
+    }
+
+    /// Says the window is waiting for the session before to let go of the project, `waited` so
+    /// far, at `now` ([`crate::takeover`]): the window's only bar until the project opens. The
+    /// bar changes once a second, so a call within the same second builds nothing.
+    pub(crate) fn last_session(&mut self, waited: Duration, now: Instant) {
+        let prompt = Prompt::LastSession {
+            seconds: waited.as_secs(),
+        };
+        if self.prompt != prompt {
+            self.prompt = prompt;
+            self.ui.set_bar(self.prompt.bar(), now);
+        }
+    }
+
+    /// Says the window is waiting for another window to close the project `name`, at `now`
+    /// ([`crate::takeover`]): the window's only bar until the project opens.
+    pub(crate) fn open_elsewhere(&mut self, name: &str, now: Instant) {
+        let prompt = Prompt::OpenElsewhere {
+            name: name.to_owned(),
+        };
+        if self.prompt != prompt {
+            self.prompt = prompt;
+            self.ui.set_bar(self.prompt.bar(), now);
+        }
     }
 
     /// Takes the bar away, and any note behind it.
@@ -623,7 +719,10 @@ impl Dialogs {
     /// Puts `prompt` on the bar, a note it replaces coming back after it.
     fn say_over_a_note(&mut self, prompt: Prompt, now: Instant) {
         let was = std::mem::replace(&mut self.prompt, prompt);
-        if matches!(was, Prompt::Restored { .. } | Prompt::EarlierVersion { .. }) {
+        if matches!(
+            was,
+            Prompt::Restored { .. } | Prompt::CopyUnfinished { .. } | Prompt::EarlierVersion { .. }
+        ) {
             self.behind = Some(was);
         }
         self.show_prompt(now);
@@ -640,7 +739,10 @@ impl Dialogs {
     pub(crate) const fn can_tell_of_stopping(&self) -> bool {
         matches!(
             self.prompt,
-            Prompt::None | Prompt::Restored { .. } | Prompt::EarlierVersion { .. }
+            Prompt::None
+                | Prompt::Restored { .. }
+                | Prompt::CopyUnfinished { .. }
+                | Prompt::EarlierVersion { .. }
         )
     }
 
@@ -963,7 +1065,6 @@ impl Dialogs {
 #[expect(clippy::missing_panics_doc, reason = "tests panic to fail")]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use super::*;
     use crate::saving::{DabsDropped, TilesLost, Work};
@@ -1087,8 +1188,9 @@ mod tests {
             let frame = dialogs.frame(now).expect("it draws");
             let bar = dialogs.bar().expect("a bar");
             let labels = bar.controls().iter().map(|c| c.label.as_str());
-            let said = [bar.title(), bar.detail().unwrap_or_default()];
-            let letters = said.into_iter().chain(labels).flat_map(str::chars);
+            let details = bar.details().iter().map(String::as_str);
+            let said = std::iter::once(bar.title()).chain(details);
+            let letters = said.chain(labels).flat_map(str::chars);
             let letters = letters.filter(|letter| !letter.is_whitespace()).count();
             assert_eq!(frame.list.glyphs.len(), letters, "{}", failure.detail());
         }
@@ -1107,8 +1209,9 @@ mod tests {
         let frame = dialogs.frame(now).expect("it draws");
         let bar = dialogs.bar().expect("a bar");
         let labels = bar.controls().iter().map(|c| c.label.as_str());
-        let said = [bar.title(), bar.detail().unwrap_or_default()];
-        let letters = said.into_iter().chain(labels).flat_map(str::chars);
+        let details = bar.details().iter().map(String::as_str);
+        let said = std::iter::once(bar.title()).chain(details);
+        let letters = said.chain(labels).flat_map(str::chars);
         let letters = letters.filter(|letter| !letter.is_whitespace()).count();
         assert_eq!(frame.list.glyphs.len(), letters, "{}", bar.title());
     }
@@ -1151,7 +1254,7 @@ mod tests {
     fn a_note_comes_back_after_crash_protection_stopping() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&earlier(SystemTime::now()), now);
+        dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
         assert!(dialogs.can_tell_of_stopping(), "a note only tells");
         dialogs.protection_stopped(SaveTrouble::Other, now);
         assert!(dialogs.says_stopped());
@@ -1191,7 +1294,7 @@ mod tests {
         let mut dialogs = dialogs(now);
         let error = anyhow::anyhow!("no room");
         dialogs.failed(SaveFailure::of_copy(&error), now);
-        dialogs.note(&earlier(SystemTime::now()), now);
+        dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
         assert!(dialogs.failing(), "the failure comes first");
         assert!(!dialogs.noting());
         dialogs.dismiss(now);
@@ -1204,7 +1307,7 @@ mod tests {
     fn a_failure_over_a_note_gives_it_back() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&earlier(SystemTime::now()), now);
+        dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
         dialogs.failed(full_disk(), now);
         assert!(dialogs.failing());
         assert_eq!(dialogs.answer_failure(now), Some(full_disk()));
@@ -1216,7 +1319,7 @@ mod tests {
     fn clearing_the_bar_takes_a_note_behind_it_too() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&earlier(SystemTime::now()), now);
+        dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
         dialogs.failed(full_disk(), now);
         dialogs.clear_prompt(now);
         assert!(!dialogs.routes(), "no bar");
@@ -1585,7 +1688,7 @@ mod tests {
         let now = Instant::now();
         let when = SystemTime::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&restored(when), now);
+        dialogs.note(&restored(when), LastStroke::Whole, now);
         let last_save = Control {
             label: "Use last save instead".to_owned(),
             action: Action::UseLastSave,
@@ -1597,10 +1700,28 @@ mod tests {
     }
 
     #[test]
+    fn a_last_stroke_that_cant_be_finished_is_a_line_under_the_notes_time() {
+        let now = Instant::now();
+        let when = SystemTime::now();
+        let mut dialogs = dialogs(now);
+        dialogs.note(&restored(when), LastStroke::Unfinished, now);
+        let last_save = Control {
+            label: "Use last save instead".to_owned(),
+            action: Action::UseLastSave,
+            emphasis: Emphasis::Quiet,
+        };
+        let said = said_now(when).expect("a time the clock can say");
+        let bar = Bar::new("Your unsaved work is back", vec![last_save])
+            .with_detail(said)
+            .with_detail("Your last stroke couldn't be finished; the rest of your work is back.");
+        assert_eq!(dialogs.bar(), Some(bar));
+    }
+
+    #[test]
     fn the_note_leaves_after_ten_seconds_and_says_when_to_come_back() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&restored(SystemTime::now()), now);
+        dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
         let almost = now + Duration::from_millis(9_999);
         let until = now + Duration::from_secs(10);
         assert_eq!(dialogs.next_change(), Some(until), "the idle loop wakes");
@@ -1617,7 +1738,7 @@ mod tests {
     fn a_note_and_a_saved_chip_say_the_sooner_of_the_two() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&restored(SystemTime::now()), now);
+        dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
         dialogs.saved(now);
         assert_eq!(dialogs.next_change(), Some(now + hold()), "the chip first");
     }
@@ -1626,7 +1747,7 @@ mod tests {
     fn the_close_bar_taking_over_stops_the_notes_clock() {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&restored(SystemTime::now()), now);
+        dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
         dialogs.ask_close("first-sculpt", now);
         let later = now + Duration::from_secs(11);
         dialogs.update(EDITED, later);
@@ -1652,7 +1773,7 @@ mod tests {
         let now = Instant::now();
         let when = SystemTime::now();
         let mut dialogs = dialogs(now);
-        dialogs.note(&earlier(when), now);
+        dialogs.note(&earlier(when), LastStroke::Whole, now);
         let ignore = Control {
             label: "Ignore".to_owned(),
             action: Action::Ignore,
@@ -1677,11 +1798,11 @@ mod tests {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
         assert_eq!(dialogs.begin_copy(now), None, "nothing to copy");
-        dialogs.note(&restored(SystemTime::now()), now);
+        dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
         assert_eq!(dialogs.begin_copy(now), None, "nor with this note");
         assert!(dialogs.says_restored(), "which stays");
 
-        dialogs.note(&earlier(SystemTime::now()), now);
+        dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
         let found = dialogs.begin_copy(now).expect("what was found");
         assert_eq!(found.path, std::path::Path::new("recovery.bcrf"));
         assert_eq!(dialogs.bar(), Some(Bar::new("Saving", Vec::new())));
@@ -1694,7 +1815,7 @@ mod tests {
         let now = Instant::now();
         let mut dialogs = dialogs(now);
         dialogs.pen_down(now);
-        dialogs.note(&restored(SystemTime::now()), now);
+        dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
         assert!(!bar_rising(&mut dialogs, now), "nothing shows");
         dialogs.pen_up(now);
         assert!(bar_rising(&mut dialogs, now), "here it comes");
@@ -1720,13 +1841,101 @@ mod tests {
             let close = [Action::DontSave, Action::KeepSculpting, Action::Save];
             assert_controls_found(&dialogs, &close, seen, scale);
 
-            dialogs.note(&restored(SystemTime::now()), now);
+            dialogs.note(&restored(SystemTime::now()), LastStroke::Whole, now);
             assert_controls_found(&dialogs, &[Action::UseLastSave], seen, scale);
 
-            dialogs.note(&earlier(SystemTime::now()), now);
+            dialogs.note(&earlier(SystemTime::now()), LastStroke::Whole, now);
             let found = [Action::Ignore, Action::OpenCopy];
             assert_controls_found(&dialogs, &found, seen, scale);
         }
+    }
+
+    #[test]
+    fn the_last_session_bar_says_how_long_it_has_waited() {
+        let now = Instant::now();
+        let mut dialogs = dialogs(now);
+        dialogs.last_session(Duration::from_millis(5_400), now);
+        let bar = dialogs.bar().expect("a bar");
+        assert_eq!(bar.title(), "Finishing your last session");
+        assert_eq!(
+            bar.details(),
+            ["Your project opens once it's done. 0:05 so far."]
+        );
+        assert!(
+            bar.controls().is_empty(),
+            "nothing to answer: closing the window will do"
+        );
+        assert!(dialogs.needs_frame(now), "it shows");
+        let seen = now + Theme::GLASS.fade * 2;
+        drop(dialogs.frame(seen));
+        dialogs.last_session(Duration::from_millis(5_900), seen);
+        assert!(!dialogs.needs_frame(seen), "the same second builds nothing");
+        dialogs.last_session(Duration::from_secs(75), seen);
+        let later = dialogs.bar().expect("a bar");
+        assert_eq!(
+            later.details(),
+            ["Your project opens once it's done. 1:15 so far."]
+        );
+        assert!(dialogs.needs_frame(seen), "a new second is drawn");
+    }
+
+    #[test]
+    fn a_project_open_elsewhere_says_so_and_counts_nothing() {
+        let now = Instant::now();
+        let mut dialogs = dialogs(now);
+        dialogs.open_elsewhere("first-sculpt", now);
+        let bar = dialogs.bar().expect("a bar");
+        assert_eq!(bar.title(), "first-sculpt is open elsewhere");
+        assert_eq!(bar.details(), ["It opens here once that closes."]);
+        assert!(bar.controls().is_empty(), "nothing to answer");
+        let seen = now + Theme::GLASS.fade * 2;
+        drop(dialogs.frame(seen));
+        dialogs.open_elsewhere("first-sculpt", seen + Duration::from_secs(5));
+        assert!(!dialogs.needs_frame(seen), "no counter: nothing changes");
+        // A finisher found meanwhile: the bar says so instead.
+        dialogs.last_session(Duration::from_secs(3), seen);
+        let finishing = dialogs.bar().expect("a bar");
+        assert_eq!(finishing.title(), "Finishing your last session");
+        assert!(dialogs.needs_frame(seen), "drawn");
+    }
+
+    #[test]
+    fn the_open_elsewhere_bar_fits_the_smallest_window() {
+        let now = Instant::now();
+        let (width, height) = Theme::GLASS.window_min;
+        let mut dialogs = Dialogs::new(Size::new(width, height), 1.0, Blend::Display, now);
+        dialogs.open_elsewhere("a project with a name as long as anyone", now);
+        let frame = dialogs.frame(now).expect("it draws");
+        let bar = dialogs.bar().expect("a bar");
+        let details = bar.details().iter().map(String::as_str);
+        let said = std::iter::once(bar.title()).chain(details);
+        let letters = said.flat_map(str::chars);
+        let letters = letters.filter(|letter| !letter.is_whitespace());
+        assert_eq!(
+            frame.list.glyphs.len(),
+            letters.count(),
+            "every letter draws"
+        );
+    }
+
+    #[test]
+    fn the_last_session_bar_fits_the_smallest_window() {
+        let now = Instant::now();
+        let (width, height) = Theme::GLASS.window_min;
+        let mut dialogs = Dialogs::new(Size::new(width, height), 1.0, Blend::Display, now);
+        dialogs.last_session(Duration::from_hours(10), now);
+        let frame = dialogs.frame(now).expect("it draws");
+        let bar = dialogs.bar().expect("a bar");
+        let details = bar.details().iter().map(String::as_str);
+        let said = std::iter::once(bar.title()).chain(details);
+        let letters = said
+            .flat_map(str::chars)
+            .filter(|letter| !letter.is_whitespace());
+        assert_eq!(
+            frame.list.glyphs.len(),
+            letters.count(),
+            "every letter draws"
+        );
     }
 
     /// Checks `actions` can all be hit at `seen`.

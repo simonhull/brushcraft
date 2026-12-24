@@ -19,8 +19,12 @@
 //!   their finest work ([`Preview`], "Big brushes" below) and wait for later steps. The edit closes
 //!   the store's epoch, which the frame loop drains after the brush phase and uploads in the same
 //!   frame (a step between frames: in the next).
-//! - **The op:** a stroke's op begins ([`Project::begin_stroke`]) as its first dabs are applied, so
-//!   every edit of the store's current op is that stroke's.
+//! - **The op:** a stroke's op begins ([`Project::begin_stroke`]) as the stroke does, at its `Down`
+//!   once the engine finds the surface under it, before it places a dab: so every edit of the
+//!   store's current op is that stroke's, and its journal is open for its first dab ("The journal"
+//!   below). It begins without waiting; its first landing may have to wait for its pen-down cut
+//!   ("The first landing waits for its cut", below). A stroke whose op can't begin doesn't begin
+//!   either, its samples dropped.
 //! - **A stroke begins on what the last one left:** it reads its pen-down surface (the brush-engine
 //!   spec), which is the surface once every stroke before it has landed. So a pen `Down` while an
 //!   earlier stroke still has dabs to apply (its pen lifted) waits, with every event after it, and
@@ -99,6 +103,74 @@
 //! began, never its own dabs, whether they have landed, wait in the queue or are shown ahead. So
 //! what a stroke places doesn't depend on how far its finest work has got.
 //!
+//! # The journal: what is placed and what has landed
+//!
+//! Dabs placed and not yet landed would live only in memory, so the brush journals them into the
+//! recovery file (the dab journal spec, "The journal"): a crash then loses about a second of them,
+//! and never a landed part of the stroke.
+//!
+//! - **Placed:** each dab goes to [`Project::journal_placed`] once, as it joins the stroke's queue,
+//!   in placement order (symmetry copies included), as its 84 bytes ([`DabRow`]): the queue's own
+//!   memory, cast in place, so the frame's path copies and allocates nothing for it. A dab shown
+//!   ahead is placed like any other: a big brush's stroke is journalled from its first dab, however
+//!   long it is shown before any lands.
+//! - **Landed:** the stroke counts the dabs [`apply_dabs`] has applied (shown or not: showing lands
+//!   nothing), and passes the count to [`Project::journal_landed`] right after each [`apply_dabs`]
+//!   that succeeds, in the same call on the owner thread. The brush never ticks the project
+//!   ([`Project::tick`], which can cut the journal at a flush) and the frame loop ticks only
+//!   between brush calls, so no cut ever falls between a landing's edits and its count.
+//! - **Dropped:** dabs dropped after an error are never counted landed by the brush: a failed
+//!   [`apply_dabs`] passes no count (how far it got is unknown), and its stroke ends in that same
+//!   call, where the store closes the journal counting every dab landed so that a restore never
+//!   lands them. The dabs of a push that failed never join the queue, so they are never journalled.
+//! - A journal call that fails means the brush's bookkeeping broke: it ends the stroke as a store
+//!   error does ("Errors" below).
+//! - **The first landing waits for its cut.** A stroke's op begins ahead
+//!   ([`Project::begin_stroke`]): when strokes come back to back, a save point at the stroke's
+//!   pen-down surface is the flush's queued behind the one in flight, and until that flush has
+//!   taken its cut the stroke may not land ([`Project::may_land`]). Its dabs are placed, journalled
+//!   and shown ahead meanwhile, as when the budget doesn't fit, and none is applied; the frame
+//!   loop's ticks and polls drive the flushes ([`Project::tick`]), so it may land within the flush
+//!   in flight's syncs, and lands then. A close's or a save's landing, which has no frames to wait
+//!   for, waits for the cut ([`Project::wait_to_land`]).
+//! - **The op begins at the `Down`,** before any dab is placed: a stroke that places no dab (a tap
+//!   off the brush's reach, say) still records an op, with no edits. And [`Project::begin_stroke`]
+//!   may roll the recovery file over then, if its writer failed since the last call: the `Down`
+//!   takes that roll-over's time.
+//!
+//! # A stroke a restore found
+//!
+//! A crash during a landing leaves the stroke's journal in the recovery file. A restore finds it
+//! ([`Project::take_open_stroke`]), and the frame loop hands it to the brush before its first
+//! frame ([`crate::frame::Owner::resume_stroke`], [`Brush::resume`]; the dab journal spec,
+//! "Restoring a journalled stroke"):
+//!
+//! - **Taken on:** its rows are read back as dabs (each is a [`Dab`]'s bytes, in the layout
+//!   [`stroke::DAB_FORMAT`] names), and the project resumes it ([`Project::resume_stroke`]): its op
+//!   reopened, its pen-down shapes installed, its journal counting on from its landed count. The
+//!   brush holds it as a stroke whose pen has lifted, with no engine stroke and nothing to record:
+//!   its dabs queued, each with the tiles it touches, as placed dabs are, and never journalled
+//!   again (the file holds them).
+//! - **Shown at once,** every dab ahead of its finest work ([`Preview::show`], over what the
+//!   renderer draws from the start: its floor), so the whole stroke is on screen in the first
+//!   frame, which reports them shown.
+//! - **Landed as a lifted stroke:** the catch-up lands it as any stroke whose pen has lifted, and a
+//!   `Down` meanwhile waits behind it, as behind any landing. Once every dab has landed its op ends
+//!   unrecorded ([`Project::end_unrecorded_stroke`]): the journal holds no pen samples, and a
+//!   stroke record is history, never needed to open.
+//! - **Not taken on** with rows of another layout ([`OtherDabFormat`](resume::OtherDabFormat)), a
+//!   row that can't be a dab of the model (a damaged or hostile file,
+//!   [`HostileDab`](resume::HostileDab)), or by a project that won't resume it (asked twice if the
+//!   first refusal is the cache's): the restored tiles stand, and the project's next stroke closes
+//!   it in the file. The restore note says so.
+//! - **With no window** (a copy of found work, [`finish_restored`]) it is taken on the same way and
+//!   landed whole at once, blocking, before the copy is saved.
+//!
+//! It lands close to what the live landing would have made, not bit for bit: the stroke state
+//! ([`sculpt::Stroke`]) starts each vertex it touches from the stored, rounded value, where the
+//! live one kept it unrounded, so each is rounded once more, by at most half its tile's
+//! quantization step.
+//!
 //! # Warming under a hovering pen
 //!
 //! A stroke's first sample finds the surface under it cold: evaluating the reach ball's tiles
@@ -123,6 +195,11 @@
 //!   one, and applying them again would count some twice), and the spatial index is rebuilt from
 //!   the bounds the project keeps (`apply_dabs` may have left it stale), retried each frame until
 //!   it loads;
+//! - a journal that refuses the dabs a push or the pen's lift placed has them dropped, and ends the
+//!   engine stroke; one that refuses a landed count drops the stroke's dabs left after the batch
+//!   applied, so the stroke ends in that call, its journal closed by the store before any cut could
+//!   pair the batch's edits with the count before it;
+//! - an op that can't begin ([`Project::begin_stroke`]) starts no stroke;
 //! - a record [`Project::end_stroke`] refuses ([`ProjectError::Cache`],
 //!   [`ProjectError::NotTheStroke`], or one that can't be made) ends the stroke unrecorded
 //!   ([`Project::end_unrecorded_stroke`]), so its edits are still flushed.
@@ -137,14 +214,15 @@ use input::Phase;
 use render::camera::View;
 use sculpt::{Preview, StoreSurface, apply_dabs};
 use store::{
-    Evaluation, OpId, PenSample as RecordSample, PenTilt, Project, ProjectError, SpatialIndex,
-    StrokeCamera, StrokeRecord, StrokeRecordError, TileStore,
+    Evaluation, OpId, OpenStroke, PenSample as RecordSample, PenTilt, Project, ProjectError,
+    SpatialIndex, StrokeCamera, StrokeRecord, StrokeRecordError, TileStore,
 };
 use stroke::{
     DVec3, Dab, Hit, Projector, REACH_RADII, Radius, Ray, Sample, ScreenPoint, Strength,
     StrengthMode, Stroke, StrokeId, StrokeSettings, Surface, Tilt, Twist, Unit,
 };
 
+pub(crate) use self::resume::{finish_restored, unseen_view};
 use crate::camera::{Camera, Pixel};
 use crate::frame::{
     Brush, BrushBudget, BrushChange, BrushContext, BrushReport, Drawing, Kept, LATENCY_AIM,
@@ -153,6 +231,7 @@ use crate::frame::{
 use crate::pen::{ForBrush, PenFrame, PenSample, Route};
 use crate::saving::DabsDropped;
 
+mod resume;
 #[cfg(test)]
 #[expect(clippy::missing_panics_doc, reason = "tests panic to fail")]
 mod tests;
@@ -537,24 +616,51 @@ struct Source {
     shown: bool,
 }
 
-/// A stroke, from its `Down` until its op ends: its engine stroke while the pen is down, what its
-/// record keeps, and its dabs not yet applied.
+impl Source {
+    /// Where `dab`, placed from the sample at `times`, came from: the tiles of `index` its sphere
+    /// touches, not shown yet.
+    fn of(dab: &Dab, times: SampleTimes, index: &SpatialIndex) -> Self {
+        let [x, y, z] = dab.position;
+        let touched = index.query_sphere(geom::Vec3::new(x, y, z), dab.radius);
+        Self {
+            times,
+            tiles: touched.collect(),
+            shown: false,
+        }
+    }
+}
+
+/// What a stroke drawn with the pen keeps for its record ([`StrokeRecord`]).
+#[derive(Debug)]
+struct Recording {
+    /// The brush's settings as the stroke began (the engine holds its own copy, its radius frozen
+    /// at the first hit).
+    settings: StrokeSettings,
+    /// The camera at the stroke's start.
+    camera: StrokeCamera,
+    /// The samples the engine read.
+    samples: Vec<RecordSample>,
+}
+
+/// A stroke, from its `Down` (or its resuming, for one a restore found) until its op ends: its
+/// engine stroke while the pen is down, what its record keeps, and its dabs not yet applied.
 #[derive(Debug)]
 struct Pending {
     /// The engine's stroke; `None` once it has ended (pen up, or an error), while its queued
-    /// dabs are applied.
+    /// dabs are applied, and for a stroke a restore found, whose pen has lifted.
     engine: Option<Stroke>,
-    /// The brush's settings as the stroke began, which its record keeps (the engine holds its own
-    /// copy, its radius frozen at the first hit).
-    settings: StrokeSettings,
-    /// The camera at the stroke's start, which its record keeps.
-    camera: StrokeCamera,
-    /// The samples the engine read, which its record keeps.
-    samples: Vec<RecordSample>,
-    /// Its op, once begun: as its first dabs are applied.
-    op: Option<OpId>,
+    /// What its record keeps; `None` for a stroke a restore found ([`Sculpting::resume`]): the
+    /// journal holds no pen samples, so it ends unrecorded
+    /// ([`Project::end_unrecorded_stroke`]).
+    record: Option<Recording>,
+    /// Its op, begun with it: every edit of its dabs is part of it, and its journal is the op's.
+    op: OpId,
     /// Its dabs not yet applied, oldest first.
     dabs: VecDeque<Dab>,
+    /// How many of its dabs [`apply_dabs`] has applied, in placement order: the last landed count
+    /// its journal accepted ([`Project::journal_landed`]). Placed, it has `landed + dabs.len()`
+    /// until the journal refuses a count, which ends the stroke.
+    landed: u32,
     /// Where each of `dabs` came from, and its cost.
     sources: VecDeque<Source>,
     /// Its last sample's times: a lost `Up`'s tail is timed from it.
@@ -571,6 +677,17 @@ struct Pending {
     /// Its last two dabs placed, the latest last: where it heads, for the warming ahead of it.
     heading: [Option<Dab>; 2],
 }
+
+/// A dab as the stroke's journal keeps it ([`Project::journal_placed`]): its bytes, one opaque row
+/// of [`store::DAB_BYTES`].
+type DabRow = [u8; store::DAB_BYTES];
+
+// A dab is exactly one row, so casting dabs to rows ([`Pending::place`]) never meets a size it
+// can't cast; a row's alignment is 1, a dab's 4, so any dab is a row in place.
+const _: () = assert!(
+    size_of::<Dab>() == store::DAB_BYTES,
+    "a dab is one journal row"
+);
 
 impl Pending {
     /// Notes the stroke's start in `start` once its first dab is queued, dated by its `Down`:
@@ -593,31 +710,45 @@ impl Pending {
     fn done(&self) -> bool {
         self.engine.is_none() && self.dabs.is_empty()
     }
-}
 
-/// Queues `placed` on a stroke's `queue`: dabs placed by the sample at `times`, each with the
-/// tiles of `index` its sphere touches.
-fn enqueue(
-    (dabs, sources, heading): (
-        &mut VecDeque<Dab>,
-        &mut VecDeque<Source>,
-        &mut [Option<Dab>; 2],
-    ),
-    placed: impl Iterator<Item = Dab>,
-    times: SampleTimes,
-    index: &SpatialIndex,
-) {
-    for dab in placed {
-        *heading = [heading[1], Some(dab)];
-        let [x, y, z] = dab.position;
-        let touched = index.query_sphere(geom::Vec3::new(x, y, z), dab.radius);
-        let keys: Vec<TileKey> = touched.collect();
-        dabs.push_back(dab);
-        sources.push_back(Source {
-            times,
-            tiles: keys,
-            shown: false,
-        });
+    /// Queues `placed`, the dabs the sample at `times` placed, each with the tiles of `index` its
+    /// sphere touches, and journals them in `project` ([`Project::journal_placed`]), in order, as
+    /// their bytes in the queue itself: the journal is given the queue's memory, cast to rows,
+    /// so it costs no copy and no allocation here. Returns how many joined the queue.
+    ///
+    /// Making the queue contiguous moves its dabs only when its ring has wrapped, as
+    /// [`apply_dabs`]'s batch makes it so anyway.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::journal_placed`]: none of them joins the queue then, and it is as it was.
+    fn place(
+        &mut self,
+        placed: impl Iterator<Item = Dab>,
+        times: SampleTimes,
+        index: &SpatialIndex,
+        project: &mut Project,
+    ) -> Result<usize, ProjectError> {
+        let (before, heading) = (self.dabs.len(), self.heading);
+        for dab in placed {
+            self.heading = [self.heading[1], Some(dab)];
+            self.dabs.push_back(dab);
+            self.sources.push_back(Source::of(&dab, times, index));
+        }
+        let queue: &[Dab] = self.dabs.make_contiguous();
+        let new = queue.get(before..).unwrap_or_default();
+        if new.is_empty() {
+            return Ok(0);
+        }
+        let rows: &[DabRow] = bytemuck::cast_slice(new);
+        let count = rows.len();
+        if let Err(error) = project.journal_placed(rows) {
+            self.dabs.truncate(before);
+            self.sources.truncate(before);
+            self.heading = heading;
+            return Err(error);
+        }
+        Ok(count)
     }
 }
 
@@ -733,6 +864,10 @@ pub(crate) struct Sculpting {
     /// Whether the last route raycast its `Down` and found no surface
     /// ([`Brush::routed_off_surface`]).
     route_missed: bool,
+    /// Test record: how many steps that land at once found the stroke waiting for its cut, and
+    /// waited ([`Sculpting::may_land`]).
+    #[cfg(test)]
+    waited_to_land: u64,
 }
 
 impl Sculpting {
@@ -775,6 +910,8 @@ impl Sculpting {
             status: (Vec::new(), None),
             stroke_start: None,
             route_missed: false,
+            #[cfg(test)]
+            waited_to_land: 0,
         };
         brush.refresh_status();
         brush
@@ -1005,8 +1142,10 @@ impl Sculpting {
         }
     }
 
-    /// Starts a stroke at `down` (routed to the brush), if the engine finds the surface under it:
-    /// with none under way ([`Sculpting::admit`] holds a `Down` back until then).
+    /// Starts a stroke at `down` (routed to the brush), if the engine finds the surface under it,
+    /// and begins its op ahead ([`Project::begin_stroke`]): with none under way
+    /// ([`Sculpting::admit`] holds a `Down` back until then). It lands once it may (see "The
+    /// journal" in the module notes).
     fn begin(&mut self, scene: &mut Scene<'_>, down: &PenSample) {
         self.warm = Warm::default();
         let routed = self.routed.take();
@@ -1029,16 +1168,28 @@ impl Sculpting {
         let Some(engine) = engine else {
             return;
         };
+        // Before its first dab: the op's journal takes every dab it places.
+        let op = match scene.project.begin_stroke() {
+            Ok(op) => op,
+            Err(error) => {
+                // No op, so nothing of it can be applied: it is dropped.
+                self.dropped("starting a stroke's op", &error);
+                return;
+            }
+        };
         if self.error.take().is_some() {
             self.errors += 1;
         }
         self.stroke = Some(Pending {
             engine: Some(engine),
-            settings: self.settings.clone(),
-            camera: stroke_camera(scene.camera, &projector.view),
-            samples: vec![record_sample(&first)],
-            op: None,
+            record: Some(Recording {
+                settings: self.settings.clone(),
+                camera: stroke_camera(scene.camera, &projector.view),
+                samples: vec![record_sample(&first)],
+            }),
+            op,
             dabs: VecDeque::new(),
+            landed: 0,
             sources: VecDeque::new(),
             last: times_of(down),
             placed_at: Instant::now(),
@@ -1049,8 +1200,9 @@ impl Sculpting {
         });
     }
 
-    /// Feeds `sample` (a `Drag` of the open stroke) to the engine, queueing the dabs it places;
-    /// a store error ends the stroke there, its dabs dropped.
+    /// Feeds `sample` (a `Drag` of the open stroke) to the engine, queueing and journalling the
+    /// dabs it places; a store error (the journal's included) ends the stroke there, its dabs
+    /// dropped.
     fn push(&mut self, scene: &mut Scene<'_>, sample: &PenSample) {
         let Some(engine_sample) = self.engine_sample(sample) else {
             return;
@@ -1058,7 +1210,8 @@ impl Sculpting {
         let Some(pending) = self.stroke.as_mut().filter(|stroke| stroke.open()) else {
             return;
         };
-        let Some(engine) = &mut pending.engine else {
+        // Out while its dabs are queued, which borrow it; back only if they all were.
+        let Some(mut engine) = pending.engine.take() else {
             return;
         };
         let projector = scene.projector;
@@ -1066,36 +1219,35 @@ impl Sculpting {
         let placed = engine.push(&projector, &mut surface, engine_sample);
         let finished = surface.finish();
         let times = times_of(sample);
-        pending.samples.push(record_sample(&engine_sample));
+        if let Some(record) = &mut pending.record {
+            record.samples.push(record_sample(&engine_sample));
+        }
         let gap = times
             .received
             .saturating_duration_since(pending.last.received);
         pending.interval = smoothed_interval(pending.interval, gap);
         pending.last = times;
-        match finished {
-            Ok(()) => {
-                let queue = (
-                    &mut pending.dabs,
-                    &mut pending.sources,
-                    &mut pending.heading,
-                );
-                let before = queue.0.len();
-                enqueue(queue, placed, times, scene.index);
-                if pending.dabs.len() > before {
+        if let Err(error) = finished {
+            drop(placed);
+            self.dropped("placing dabs", &error);
+            return;
+        }
+        let queued = pending.place(placed, times, scene.index, scene.project);
+        match queued {
+            Ok(count) => {
+                pending.engine = Some(engine);
+                if count > 0 {
                     pending.placed_at = Instant::now();
                 }
                 pending.note_start(&mut self.stroke_start);
             }
-            Err(error) => {
-                drop(placed);
-                pending.engine = None;
-                self.dropped("placing dabs", &error);
-            }
+            Err(error) => self.dropped("journalling the dabs placed", &error),
         }
     }
 
-    /// Ends the open stroke's engine stroke, if there is one, queueing its tail: the pen lifted
-    /// at `up`, or (`None`) its `Up` was lost, and the tail is timed from its last sample.
+    /// Ends the open stroke's engine stroke, if there is one, queueing and journalling its tail:
+    /// the pen lifted at `up`, or (`None`) its `Up` was lost, and the tail is timed from its last
+    /// sample.
     fn lift(&mut self, scene: &mut Scene<'_>, up: Option<&PenSample>) {
         let Some(pending) = self.stroke.as_mut() else {
             return;
@@ -1107,20 +1259,15 @@ impl Sculpting {
         let projector = scene.projector;
         let mut surface = StoreSurface::new(scene.project.store(), scene.index);
         let tail = engine.end(&projector, &mut surface);
-        match surface.finish() {
-            Ok(()) => {
-                let queue = (
-                    &mut pending.dabs,
-                    &mut pending.sources,
-                    &mut pending.heading,
-                );
-                enqueue(queue, tail, times, scene.index);
-                pending.note_start(&mut self.stroke_start);
-            }
-            Err(error) => {
-                drop(tail);
-                self.dropped("placing the stroke's last dabs", &error);
-            }
+        if let Err(error) = surface.finish() {
+            drop(tail);
+            self.dropped("placing the stroke's last dabs", &error);
+            return;
+        }
+        let queued = pending.place(tail, times, scene.index, scene.project);
+        match queued {
+            Ok(_) => pending.note_start(&mut self.stroke_start),
+            Err(error) => self.dropped("journalling the stroke's last dabs", &error),
         }
     }
 
@@ -1174,6 +1321,19 @@ impl Sculpting {
     /// `report` (their samples among those whose latency the frame carries). A preview that
     /// fails leaves the dabs it didn't show to be shown (or applied) by a later step.
     fn show(&mut self, scene: &mut Scene<'_>, report: &mut BrushReport) {
+        self.show_on(scene.project, scene.index, scene.drawn, report);
+    }
+
+    /// [`Sculpting::show`] on `project`'s tiles, found by `index`, previews made of those `drawn`:
+    /// what showing needs of a scene, for a stroke taken on before any view
+    /// ([`Sculpting::resume`]).
+    fn show_on(
+        &mut self,
+        project: &mut Project,
+        index: &SpatialIndex,
+        drawn: Drawing<'_>,
+        report: &mut BrushReport,
+    ) {
         let Some(preview) = &mut self.preview else {
             return;
         };
@@ -1186,13 +1346,9 @@ impl Sculpting {
             return;
         }
         let before = preview.shown();
-        let drawn = scene.drawn;
-        let shown = preview.show(
-            scene.project.store(),
-            scene.index,
-            &dabs,
-            &|key: &TileKey| drawn.draws(key),
-        );
+        let shown = preview.show(project.store(), index, &dabs, &|key: &TileKey| {
+            drawn.draws(key)
+        });
         let count = preview.shown() - before;
         let sources = self
             .stroke
@@ -1215,9 +1371,9 @@ impl Sculpting {
     }
 
     /// Applies queued dabs while `budget` leaves time for them (all of them with none), oldest
-    /// first, beginning the stroke's op with its first and ending it once the stroke is over; at
-    /// least one dab if any is queued and the step must make progress (always for a brush that
-    /// shows nothing ahead, else as the budget says).
+    /// first, ending the stroke's op once the stroke is over (in the same call as the batch that
+    /// leaves it over, a failed one's included); at least one dab if any is queued and the step
+    /// must make progress (always for a brush that shows nothing ahead, else as the budget says).
     ///
     /// The time left is read from the clock before the batch. Dabs shown ahead keep the aim's time:
     /// a step catching up never takes the "behind" time, which is for a brush whose stroke lags
@@ -1230,6 +1386,11 @@ impl Sculpting {
     ) {
         // A close or a save lands through its own steps, whatever frames do.
         if self.landing == Landing::InSteps {
+            return;
+        }
+        // A step that must land everything (no budget: a flush's) waits, as a close's does.
+        let at_once = self.landing == Landing::Stepping || budget.is_none();
+        if !self.may_land(scene, at_once) {
             return;
         }
         let moving = self.landing == Landing::InFrames && self.pen_moving();
@@ -1269,17 +1430,6 @@ impl Sculpting {
         let Some(front) = self.stroke.as_mut() else {
             return;
         };
-        if front.op.is_none() {
-            match scene.project.begin_stroke() {
-                Ok(op) => front.op = Some(op),
-                Err(error) => {
-                    // No op, so nothing of it can be applied: it is dropped.
-                    self.stroke = None;
-                    self.dropped("starting a stroke's op", &error);
-                    return;
-                }
-            }
-        }
         let first = report.dabs_applied == 0;
         let waiting_stroke = self.landing != Landing::InFrames || !self.deferred.is_empty();
         // A frame shows each batch before the next starts, so the frames keep coming.
@@ -1343,9 +1493,34 @@ impl Sculpting {
         }
     }
 
+    /// Whether the stroke may land now ([`Project::may_land`]): its pen-down flush has taken its
+    /// cut. A frame's step goes on without landing until it has (what it would land is shown
+    /// ahead); a step that lands `at_once`, with no frames to wait for (a close's, a save's, a
+    /// flush's), waits for the cut ([`Project::wait_to_land`]), at most the flush in flight's
+    /// syncs. What waiting meets of the recovery file is reported as a stroke end's is; the stroke
+    /// may land then all the same.
+    fn may_land(&mut self, scene: &mut Scene<'_>, at_once: bool) -> bool {
+        if scene.project.may_land() {
+            return true;
+        }
+        if !at_once {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.waited_to_land += 1;
+        }
+        if let Err(error) = scene.project.wait_to_land() {
+            self.ended_with(error);
+        }
+        scene.project.may_land()
+    }
+
     /// Applies the stroke's first `count` queued dabs in one [`apply_dabs`], adding to
-    /// `report`, and lands those of them shown. A store error drops the stroke's dabs left, ends
-    /// its engine stroke, and has the spatial index rebuilt.
+    /// `report`, passes the stroke's landed count to its journal ([`Project::journal_landed`])
+    /// right after, and lands those of them shown. A store error drops the stroke's dabs left,
+    /// ends its engine stroke, and has the spatial index rebuilt; a count the journal refuses
+    /// drops the dabs left too.
     ///
     /// Returns how long [`apply_dabs`] took, what the cost model learns from ([`DabCost`] models
     /// the finest work alone, not the landing's previews made again); `None` if there was no
@@ -1380,8 +1555,19 @@ impl Sculpting {
         match applied {
             Ok(stats) => {
                 let direct: Vec<Dab> = batch.get(landing..).unwrap_or_default().to_vec();
-                front.dabs.drain(..count);
-                front.sources.drain(..count);
+                // The dabs `apply_dabs` was given: what landed.
+                let taken = batch.len();
+                front.dabs.drain(..taken);
+                front.sources.drain(..taken);
+                // The count goes with the edits, in this call: nothing ticks the project between
+                // them (see "The journal" in the module notes). A count past a `u32` saturates,
+                // and the journal refuses it.
+                let batch_dabs = u32::try_from(taken).unwrap_or(u32::MAX);
+                let reached = front.landed.saturating_add(batch_dabs);
+                let counted = scene.project.journal_landed(reached);
+                if counted.is_ok() {
+                    front.landed = reached;
+                }
                 report.dabs_applied += stats.dabs;
                 report.tiles_edited += stats.tiles_edited;
                 self.land(scene, landing, false);
@@ -1393,20 +1579,38 @@ impl Sculpting {
                 {
                     self.fail("moving the previews by dabs applied at once", &error);
                 }
+                if let Err(error) = counted {
+                    // No cut may pair the batch's edits with the count before it: the stroke
+                    // ends in this call, and its journal closes counting every dab landed.
+                    let dropped = self.drop_left("journalling the dabs landed", &error);
+                    self.land(scene, dropped, false);
+                }
             }
             Err(error) => {
-                // Every dab of the stroke left is dropped, those shown with them.
-                let dropped = front.sources.iter().filter(|s| s.shown).count();
-                front.dabs.clear();
-                front.sources.clear();
-                front.engine = None;
+                // No count: how far the batch got is unknown, and the stroke ends in this call.
+                let dropped = self.drop_left("applying dabs", &error);
                 self.index_stale = true;
-                self.dropped("applying dabs", &error);
                 self.rebuild_index(scene);
                 self.land(scene, dropped, true);
             }
         }
         Some(took)
+    }
+
+    /// Drops every dab the stroke has left to apply, those shown with them, and ends its engine
+    /// stroke, keeping `error` from `doing` as one that dropped dabs: the stroke is then over, and
+    /// [`Sculpting::apply`] ends its op in the same call. Returns how many of the dabs dropped were
+    /// shown: theirs are the previews to land ([`Sculpting::land`]).
+    fn drop_left(&mut self, doing: &str, error: &dyn std::error::Error) -> usize {
+        let shown = self.stroke.as_mut().map_or(0, |front| {
+            let shown = front.sources.iter().filter(|s| s.shown).count();
+            front.dabs.clear();
+            front.sources.clear();
+            front.engine = None;
+            shown
+        });
+        self.dropped(doing, error);
+        shown
     }
 
     /// Lands the oldest `count` dabs shown (applied, or dropped), making the previews they moved
@@ -1443,18 +1647,19 @@ impl Sculpting {
         }
     }
 
-    /// Ends `over`'s op with its record; unrecorded if the record can't be made or the project
-    /// refuses it, so its edits are flushed all the same.
+    /// Ends `over`'s op with its record; unrecorded if it has none (a stroke a restore found), if
+    /// the record can't be made or the project refuses it, so its edits are flushed all the same.
     fn end(&mut self, project: &mut Project, over: &Pending) {
         if let Some(preview) = &mut self.preview
             && let Err(error) = preview.end_stroke(project.store())
         {
             self.fail("ending the stroke's previews", &error);
         }
-        let Some(op) = over.op else {
+        let Some(recording) = &over.record else {
+            self.end_unrecorded(project);
             return;
         };
-        let record = match self.record_of(op, over) {
+        let record = match self.record_of(over.op, recording) {
             Ok(record) => record,
             Err(error) => {
                 self.fail("recording the stroke", &error);
@@ -1490,13 +1695,13 @@ impl Sculpting {
         }
     }
 
-    /// `over`'s record under its `op`: its samples (as many as a record holds), settings,
-    /// camera and the engine's version.
+    /// The record of the stroke `over` kept for, under its `op`: its samples (as many as a record
+    /// holds), settings, camera and the engine's version.
     ///
     /// # Errors
     ///
     /// As [`StrokeRecord::new`]: settings too long for a record.
-    fn record_of(&mut self, op: OpId, over: &Pending) -> Result<StrokeRecord, StrokeRecordError> {
+    fn record_of(&mut self, op: OpId, over: &Recording) -> Result<StrokeRecord, StrokeRecordError> {
         let mut record = StrokeRecord::new(
             op,
             stroke::ENGINE_VERSION,
@@ -1797,7 +2002,10 @@ struct Scene<'a> {
 impl<'a> Scene<'a> {
     /// `context`'s scene for a close: a degenerate camera gives `fallback`, the last good
     /// projector, as what is left to land hardly needs a view. `None` if there is no index, or
-    /// nothing ever gave a view: no stroke began then.
+    /// nothing ever gave a view: no stroke began then. A stroke a restore found begins with no
+    /// step, and so with no view of one; taking it on keeps the view it was taken on through as
+    /// that projector, and one with no view isn't taken on ([`Sculpting::take_on`]), so a stroke
+    /// under way always has one here.
     fn closing(context: BrushContext<'a>, fallback: Option<&ViewProjector>) -> Option<Self> {
         let BrushContext {
             project,
@@ -2005,6 +2213,10 @@ impl Brush for Sculpting {
         self.before_next_sample().filter(|_| self.pen_moving())
     }
 
+    fn resume(&mut self, context: BrushContext<'_>, stroke: OpenStroke) -> Result<()> {
+        self.take_on(context, stroke)
+    }
+
     fn begin_closing(&mut self, context: BrushContext<'_>) -> Result<()> {
         self.landing = Landing::InSteps;
         // Nothing waits for a save any more: a close lands every stroke there is, and the save
@@ -2027,6 +2239,14 @@ impl Brush for Sculpting {
     fn landing(&self) -> usize {
         let under_way = usize::from(self.stroke.is_some());
         self.queued().max(under_way) + self.deferred.len() + self.held.len()
+    }
+
+    fn journals(&self) -> bool {
+        true
+    }
+
+    fn unplaced_for_save(&self) -> usize {
+        self.deferred_in_save().count() + self.held.len()
     }
 
     fn begin_saving(&mut self, asked: Instant) {

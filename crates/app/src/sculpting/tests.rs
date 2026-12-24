@@ -1,7 +1,8 @@
 //! The brush on a small generated sphere, with no GPU.
 //!
 //! Routing on and off the surface, strokes into the store and their records, the dab budget,
-//! warming under a hovering pen, the keys, and a scripted run's record.
+//! warming under a hovering pen, the keys, a scripted run's record, and (in `journal`) the dab
+//! journal.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use crate::render_thread::Presented;
 use crate::script::{Script, Speed};
 use crate::test_dir::TestDir;
 
+mod journal;
 mod lifecycle;
 mod navigation;
 mod saving;
@@ -404,6 +406,12 @@ fn tiles(first: u16, n: u16) -> Vec<TileKey> {
     let keys = (first..first + n)
         .map(|tx| TileKey::display(geom::FaceId::new(0), level, tx, 0).expect("on the face"));
     keys.collect()
+}
+
+/// The store journals a dab as opaque rows of its own width: a dab is exactly one of them.
+#[test]
+fn a_dab_is_the_rows_the_journal_keeps() {
+    assert_eq!(size_of::<Dab>(), store::DAB_BYTES);
 }
 
 #[test]

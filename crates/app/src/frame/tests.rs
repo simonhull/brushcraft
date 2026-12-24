@@ -162,7 +162,7 @@ impl Brush for OneEdit {
             return Ok(BrushReport::default());
         }
         let key = TileKey::displacement(FaceId::new(0), Level::new(FINEST)?, 0, 0)?;
-        project.begin_stroke()?;
+        project.begin_stroke_and_wait()?;
         project
             .store()
             .edit_tile(key, |edit| edit.set(1, 1, Vec3::new(0.0, 0.0, 0.01)))??;
@@ -2707,6 +2707,35 @@ struct Lands {
     routes_to: Option<Route>,
     /// What its strokes' ends said of the recovery file.
     reports: Vec<ProjectError>,
+    /// How it closes, for the finisher's tests.
+    finishes: Finishes,
+}
+
+/// How [`Lands`] closes: what the finisher's tests set and read.
+#[derive(Debug, Default)]
+struct Finishes {
+    /// Whether it journals its dabs ([`Brush::journals`]): the close bar's Save then lets the
+    /// window go before the save is written.
+    journals: bool,
+    /// How long each of a close's steps takes, a dab each.
+    step_time: Duration,
+    /// Whether a close's steps drop their dabs, as a store error would.
+    drops: bool,
+    /// Whether a close's first step fails, its dab landed all the same.
+    fails_first: bool,
+    /// What a close's steps saw, shared with the test as the owner goes
+    /// ([`Owner::finish_unseen`]).
+    seen: std::rc::Rc<std::cell::RefCell<CloseSteps>>,
+}
+
+/// What [`Lands`]'s close steps saw.
+#[derive(Debug, Default)]
+struct CloseSteps {
+    /// When the step that made its edit began, its op left open.
+    edited_at: Option<Instant>,
+    /// Each step's start, with whether every edit and dab was in a durable save point by then
+    /// ([`Project::flushed`]).
+    steps: Vec<(Instant, bool)>,
 }
 
 impl Brush for Lands {
@@ -2725,7 +2754,7 @@ impl Brush for Lands {
         }
         let key = TileKey::displacement(FaceId::new(0), Level::new(FINEST)?, 0, 0)?;
         let project = context.project;
-        project.begin_stroke()?;
+        project.begin_stroke_and_wait()?;
         project
             .store()
             .edit_tile(key, |edit| edit.set(1, 1, Vec3::new(0.0, 0.0, 0.01)))??;
@@ -2763,6 +2792,42 @@ impl Brush for Lands {
         let landed = self.held > 0;
         self.held = self.held.saturating_sub(1);
         Ok(landed)
+    }
+
+    fn journals(&self) -> bool {
+        self.finishes.journals
+    }
+
+    /// A dab a step, each [`Finishes::step_time`] long. The first edits a tile in an op of its
+    /// own, left open until the last: only the finisher's ticks flush it meanwhile.
+    fn close_step(&mut self, context: BrushContext<'_>) -> Result<bool> {
+        if self.held == 0 {
+            return Ok(false);
+        }
+        let project = context.project;
+        let mut seen = self.finishes.seen.borrow_mut();
+        seen.steps.push((Instant::now(), project.flushed()));
+        if seen.edited_at.is_none() {
+            seen.edited_at = Some(Instant::now());
+            project.begin_stroke_and_wait()?;
+            let key = TileKey::displacement(FaceId::new(0), Level::new(FINEST)?, 0, 0)?;
+            project
+                .store()
+                .edit_tile(key, |edit| edit.set(3, 3, Vec3::new(0.0, 0.0, 0.02)))??;
+            project.store().close_epoch()?;
+        }
+        std::thread::sleep(self.finishes.step_time);
+        self.held -= 1;
+        if self.finishes.drops {
+            self.drops += 1;
+        }
+        if self.held == 0 {
+            project.end_unrecorded_stroke()?;
+        }
+        if std::mem::take(&mut self.finishes.fails_first) {
+            bail!("a landing failed");
+        }
+        Ok(true)
     }
 
     fn end_saving(&mut self) {
@@ -2999,6 +3064,437 @@ fn navigating_while_finishing_keeps_the_exit() {
         Some(WindowRequest::Exit),
         "not cancelled"
     );
+}
+
+/// [`asked_owner`], its brush journalling its dabs as the app's does: the close bar's Save lets the
+/// window go before the save is written.
+fn journalled_owner(dir: &TestDir, held: usize) -> Owner<Lands, NoUploads> {
+    let mut owner = asked_owner(dir, held);
+    owner.brush.finishes.journals = true;
+    owner
+}
+
+/// Passes of the window's loop, a step then a frame, until the owner asks something of the window.
+///
+/// Or until the save under way ends; returns what it asked, if anything. Bounded by time, not
+/// passes: a flush's syncs can outlast any count of passes that don't wait for them.
+fn until_asked<B: Brush, U: Uploads>(owner: &mut Owner<B, U>) -> Option<WindowRequest> {
+    let began = Instant::now();
+    loop {
+        if owner.save_step() == SaveStep::Waiting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run(owner, 1);
+        if let Some(request) = owner.take_request() {
+            return Some(request);
+        }
+        if owner.save_stage().is_none() {
+            owner.save_step();
+            return owner.take_request();
+        }
+        assert!(began.elapsed() < Duration::from_secs(60), "it ends");
+    }
+}
+
+/// The close bar's Save on `owner` (its bar up, dabs landing), passes until the window is asked to
+/// go unseen, and the owner's recovery file then.
+fn saved_to_finish<B: Brush, U: Uploads>(owner: &mut Owner<B, U>) -> PathBuf {
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    assert_eq!(until_asked(owner), Some(WindowRequest::Finish));
+    recovery_of(owner)
+}
+
+/// A notifier that must not be called: nothing failed.
+fn no_notice(summary: &str, body: &str) {
+    panic!("nothing to tell: {summary}: {body}");
+}
+
+#[test]
+fn save_while_landing_waits_only_for_the_journal_to_be_durable() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    assert!(
+        owner.dialogs.finishing(),
+        "the bar's progress line meanwhile"
+    );
+    assert_eq!(
+        owner.take_request(),
+        None,
+        "not before the journal is durable"
+    );
+    let asked = until_asked(&mut owner);
+    assert_eq!(asked, Some(WindowRequest::Finish), "the window goes unseen");
+    assert_eq!(
+        owner.landing(),
+        3,
+        "nothing landed for it: it waited for no dab"
+    );
+    assert!(
+        owner.project().flushed(),
+        "every edit and dab placed is in a durable save point"
+    );
+    assert!(
+        owner.save_stage().is_some(),
+        "the save is left to the finisher"
+    );
+    assert_eq!(owner.take_request(), None, "asked once");
+    owner.finish_unseen(no_notice).expect("finished");
+}
+
+/// With nothing guarding the work the window waits for the save, as it always did: the finisher
+/// would have nothing to leave behind if it failed.
+#[cfg(unix)]
+#[test]
+fn save_while_landing_with_protection_paused_waits_in_the_window() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    pause_protection(&mut owner);
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    assert_eq!(until_asked(&mut owner), Some(WindowRequest::Exit));
+    assert_eq!(owner.landing(), 0, "it landed in the window");
+    assert!(!owner.unsaved(), "and saved");
+}
+
+/// With the open stroke's pen-down surface in no save point, a durable journal restores nothing:
+/// the window waits for the save, even though nothing reported the cut that failed.
+#[test]
+fn save_while_landing_with_the_pen_down_unknown_waits_in_the_window() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    let project = &mut owner.project;
+    // Edits waiting, the writer idle: the next stroke's cut starts a flush, which fails as it
+    // cuts, and the stroke begins all the same, unreported.
+    let began = Instant::now();
+    while !project.flushed() {
+        project.request_flush(Instant::now()).expect("asked");
+        project.poll().expect("polled");
+        assert!(began.elapsed() < Duration::from_secs(60), "the flushes end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    project.begin_stroke_and_wait().expect("begun");
+    let key = TileKey::displacement(FaceId::new(0), Level::new(FINEST).expect("a level"), 0, 0)
+        .expect("a tile");
+    project
+        .store()
+        .edit_tile(key, |edit| edit.set(2, 2, Vec3::new(0.0, 0.0, 0.01)))
+        .expect("edited")
+        .expect("in range");
+    project.store().close_epoch().expect("closed");
+    project.fail_next_cut();
+    project.begin_stroke().expect("begun");
+    assert!(
+        project.protection().is_active() && owner.exposed.is_none(),
+        "nothing said so"
+    );
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    assert_eq!(
+        until_asked(&mut owner),
+        Some(WindowRequest::Exit),
+        "never Finish"
+    );
+    assert_eq!(owner.landing(), 0, "it landed in the window");
+}
+
+/// Cancel during the journal's wait is Cancel as ever: the window stays, and the save goes on in
+/// it, harmless.
+#[test]
+fn cancel_during_the_journal_wait_keeps_the_window_and_the_save() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    owner.save_step();
+    assert_eq!(owner.save_stage(), Some(Stage::Landing));
+    assert_eq!(
+        owner.after_save,
+        AfterSave::Unseen(Unseen::Flushing),
+        "waiting for the journal"
+    );
+    assert!(owner.key(UiKey::Escape, Instant::now()), "Cancel");
+    assert_eq!(owner.after_save, AfterSave::Stay, "the window stays");
+    assert_eq!(until_asked(&mut owner), None, "the window stays");
+    assert_eq!(owner.landing(), 0, "the save landed it all");
+    assert!(!owner.unsaved(), "and holds it");
+}
+
+#[test]
+fn the_finisher_lands_saves_and_removes_the_recovery_file() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    let recovery = saved_to_finish(&mut owner);
+    let seen = std::rc::Rc::clone(&owner.brush.finishes.seen);
+    owner.finish_unseen(no_notice).expect("finished");
+    assert_eq!(seen.borrow().steps.len(), 3, "it landed every dab");
+    assert!(!recovery.exists(), "the save holds everything");
+    let left = store::find_recoveries(&dir.path().join("recovery")).expect("listed");
+    assert!(left.is_empty(), "nothing else either: {left:?}");
+    let file = store::ProjectFile::open(&dir.path().join("first-sculpt.bcrf")).expect("opened");
+    let points = file.save_points().expect("save points");
+    assert_eq!(points.len(), 2, "the first save, and the finisher's");
+}
+
+#[test]
+fn the_finisher_keeps_the_recovery_file_and_notifies_when_the_save_fails() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 2);
+    owner.brush.finishes.drops = true;
+    let recovery = saved_to_finish(&mut owner);
+    let mut told = Vec::new();
+    let finished =
+        owner.finish_unseen(|summary, body| told.push((summary.to_owned(), body.to_owned())));
+    let said = format!("{:#}", finished.expect_err("not saved"));
+    assert!(said.contains("dabs were dropped"), "{said}");
+    assert_eq!(
+        told,
+        vec![(
+            "BrushCraft couldn't save first-sculpt".to_owned(),
+            "A stroke didn't finish. Your other work is safe and comes back when you open it."
+                .to_owned()
+        )],
+        "once, in the user's words"
+    );
+    assert!(recovery.exists(), "the recovery file keeps the work");
+}
+
+/// What a finisher's failure says, as `owner` finishes: the notifications sent, and the error.
+fn finished_with_notices<B: Brush, U: Uploads>(
+    owner: Owner<B, U>,
+) -> (Vec<(String, String)>, anyhow::Error) {
+    let mut told = Vec::new();
+    let finished =
+        owner.finish_unseen(|summary, body| told.push((summary.to_owned(), body.to_owned())));
+    (told, finished.expect_err("it failed"))
+}
+
+/// With the recovery file fallen short meanwhile, the notification can't call the work safe.
+#[test]
+fn a_finisher_with_the_recovery_file_short_says_recent_work_may_be_lost() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 2);
+    owner.brush.finishes.drops = true;
+    saved_to_finish(&mut owner);
+    hears(&mut owner, flush_failed()).expect("the run goes on");
+    let (told, _) = finished_with_notices(owner);
+    let [(_, body)] = told.as_slice() else {
+        panic!("one notification: {told:?}");
+    };
+    assert_eq!(
+        body,
+        "A stroke didn't finish. Open it to see what was kept: crash protection was off, so recent \
+         work may be lost."
+    );
+}
+
+/// A save that went through without some tiles' latest edits says so, and that the rest is saved.
+#[test]
+fn a_finisher_that_saved_less_part_of_a_stroke_says_so() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 2);
+    saved_to_finish(&mut owner);
+    let level = Level::new(FINEST).expect("a level");
+    let key = TileKey::displacement(FaceId::new(0), level, 0, 0).expect("a tile");
+    owner.lost.insert(key);
+    let (told, error) = finished_with_notices(owner);
+    assert!(error.is::<TilesLost>(), "{error:#}");
+    assert_eq!(
+        told,
+        vec![(
+            "BrushCraft saved first-sculpt, less part of a stroke".to_owned(),
+            "Part of a stroke is gone. The rest of your work was saved.".to_owned()
+        )]
+    );
+}
+
+/// Dabs dropped before Save that nobody was told of: the save goes through, and the notification
+/// says it is less part of a stroke, as the window's bar would.
+#[test]
+fn a_finisher_owns_up_to_dabs_dropped_untold_before_the_save() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 2);
+    owner.brush.drops = 1;
+    let recovery = saved_to_finish(&mut owner);
+    let (told, error) = finished_with_notices(owner);
+    assert!(
+        format!("{error:#}").contains("dabs were dropped"),
+        "{error:#}"
+    );
+    assert_eq!(
+        told,
+        vec![(
+            "BrushCraft saved first-sculpt, less part of a stroke".to_owned(),
+            "Part of a stroke is gone. The rest of your work was saved.".to_owned()
+        )]
+    );
+    assert!(!recovery.exists(), "the save holds the rest");
+}
+
+/// A landing error stops neither the landing nor the ticks: what is left lands, batch by batch,
+/// and the error is the run's, the save not made.
+#[test]
+fn a_finisher_lands_the_rest_after_a_landing_error() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 4);
+    owner.brush.finishes.fails_first = true;
+    let recovery = saved_to_finish(&mut owner);
+    let seen = std::rc::Rc::clone(&owner.brush.finishes.seen);
+    let (told, error) = finished_with_notices(owner);
+    assert_eq!(seen.borrow().steps.len(), 4, "every dab, a step each");
+    assert!(
+        format!("{error:#}").contains("a landing failed"),
+        "{error:#}"
+    );
+    assert_eq!(told.len(), 1, "said");
+    assert!(recovery.exists(), "the work is kept");
+}
+
+/// Protection pausing during the wait for the journal: the window waits for the save after all.
+#[test]
+fn the_recovery_file_falling_short_during_the_journal_wait_saves_in_the_window() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    owner.save_step();
+    assert_eq!(owner.after_save, AfterSave::Unseen(Unseen::Flushing));
+    hears(&mut owner, flush_failed()).expect("the run goes on");
+    assert_eq!(until_asked(&mut owner), Some(WindowRequest::Exit));
+    assert_eq!(owner.landing(), 0, "it landed in the window");
+}
+
+/// A second close while the journal is flushing changes nothing: the window still goes unseen.
+#[test]
+fn a_second_close_during_the_journal_wait_changes_nothing() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    owner.save_step();
+    assert_eq!(owner.ask_close(Instant::now()), CloseAnswer::Asked);
+    assert_eq!(owner.after_save, AfterSave::Unseen(Unseen::Flushing));
+    assert_eq!(until_asked(&mut owner), Some(WindowRequest::Finish));
+    owner.finish_unseen(no_notice).expect("finished");
+}
+
+/// A pen still down at Save waits in the window as ever: the stroke needs frames.
+#[test]
+fn a_pen_down_at_save_waits_in_the_window() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    owner.brush.pen = true;
+    assert!(owner.key(UiKey::Enter, Instant::now()), "Save");
+    assert_eq!(owner.after_save, AfterSave::Exit, "no unseen finish");
+}
+
+/// The finisher's batches have the project ticked between them, so its edits stay within a second.
+///
+/// What lands reaches the recovery file within about a second, as in a window: a kill loses no
+/// more. A tick starts a flush a second after the last began, and its syncs take what the disk
+/// takes (a few hundred milliseconds measured here), so the bound is that plus a batch or two; with
+/// no tick nothing would be durable until the landing ended.
+#[test]
+fn the_finisher_ticks_so_its_journal_stays_within_a_second() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 24);
+    let step = Duration::from_millis(150);
+    owner.brush.finishes.step_time = step;
+    saved_to_finish(&mut owner);
+    let seen = std::rc::Rc::clone(&owner.brush.finishes.seen);
+    owner.finish_unseen(no_notice).expect("finished");
+    let seen = seen.borrow();
+    let edited = seen.edited_at.expect("an edit");
+    let durable = seen
+        .steps
+        .iter()
+        .find(|(at, flushed)| *at > edited && *flushed);
+    let (at, _) = durable.expect("the edit reached a durable save point while landing");
+    let last = seen.steps.last().map(|(last, _)| *last);
+    assert!(Some(*at) < last, "before the landing's last batch");
+    let took = at.saturating_duration_since(edited);
+    assert!(
+        took <= store::FLUSH_INTERVAL * 5 / 2,
+        "within a second, its syncs and a batch or two: {took:?}"
+    );
+}
+
+/// The project file `dir`'s finisher tests save to.
+fn first_sculpt(dir: &TestDir) -> PathBuf {
+    dir.path().join("first-sculpt.bcrf")
+}
+
+#[test]
+fn a_finisher_asked_to_stop_flushes_and_releases_its_locks() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 6);
+    let recovery = saved_to_finish(&mut owner);
+    let seen = std::rc::Rc::clone(&owner.brush.finishes.seen);
+    let mut looks = 0;
+    let finished = owner.finish_unseen_unless(no_notice, || {
+        looks += 1;
+        looks > 2
+    });
+    assert_eq!(
+        finished.expect("stopped"),
+        Finished::Stopped { flushed: true },
+        "a takeover is no failure, and nobody is told"
+    );
+    assert_eq!(looks, 3, "it looks between batches");
+    assert_eq!(
+        seen.borrow().steps.len(),
+        2,
+        "and stops at its next look, the rest unlanded"
+    );
+    assert!(!crate::takeover::is_locked(&first_sculpt(&dir)), "released");
+    assert!(recovery.exists(), "the recovery file keeps the work");
+    drop(store::ProjectFile::open(&recovery).expect("and isn't held either"));
+    let file = store::ProjectFile::open(&first_sculpt(&dir)).expect("opened");
+    assert_eq!(file.save_points().expect("save points").len(), 1, "unsaved");
+    drop(file);
+    let found = store::find_recoveries(&dir.path().join("recovery")).expect("listed");
+    let [candidate] = found.as_slice() else {
+        panic!("one recovery file: {found:?}");
+    };
+    assert_eq!(candidate.status, store::CandidateStatus::Restorable);
+    assert!(candidate.last_edit.is_some(), "with the stroke's work");
+}
+
+#[test]
+fn a_finisher_asked_before_its_first_batch_lands_nothing() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    let recovery = saved_to_finish(&mut owner);
+    let seen = std::rc::Rc::clone(&owner.brush.finishes.seen);
+    let finished = owner.finish_unseen_unless(no_notice, || true);
+    assert_eq!(
+        finished.expect("stopped"),
+        Finished::Stopped { flushed: true }
+    );
+    assert!(seen.borrow().steps.is_empty(), "nothing landed");
+    assert!(recovery.exists(), "the work is kept");
+}
+
+/// With crash protection paused under it, a finisher asked to stop still lets go, keeping what is
+/// durable, and says it couldn't flush: the opener restores what there is.
+#[cfg(unix)]
+#[test]
+fn a_finisher_that_cant_flush_still_stops_and_says_so() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    saved_to_finish(&mut owner);
+    pause_protection(&mut owner);
+    let finished = owner.finish_unseen_unless(no_notice, || true);
+    assert_eq!(
+        finished.expect("stopped"),
+        Finished::Stopped { flushed: false }
+    );
+    assert!(!crate::takeover::is_locked(&first_sculpt(&dir)), "released");
+}
+
+#[test]
+fn a_finisher_never_asked_finishes_as_ever() {
+    let dir = TestDir::new();
+    let mut owner = journalled_owner(&dir, 3);
+    let recovery = saved_to_finish(&mut owner);
+    let finished = owner.finish_unseen_unless(no_notice, || false);
+    assert_eq!(finished.expect("finished"), Finished::Done);
+    assert!(!recovery.exists(), "saved");
 }
 
 #[test]
@@ -3421,7 +3917,7 @@ fn dabs_dropped_while_a_failed_save_keeps_the_window_count_as_told() {
 /// What the bar says: its title and detail, as a test can read them whichever bar it is.
 fn bar_says<B: Brush, U: Uploads>(owner: &Owner<B, U>) -> String {
     let bar = owner.dialogs.bar().expect("a bar");
-    format!("{} / {}", bar.title(), bar.detail().unwrap_or_default())
+    format!("{} / {}", bar.title(), bar.details().join(" / "))
 }
 
 /// A full disk's error, as a save gets it.
@@ -4969,7 +5465,7 @@ fn left_work(dir: &TestDir) -> (PathBuf, ProjectConfig) {
 fn edit_one_tile(project: &mut Project) {
     let level = Level::new(FINEST).expect("a level");
     let key = TileKey::displacement(FaceId::new(0), level, 0, 0).expect("a tile");
-    project.begin_stroke().expect("begun");
+    project.begin_stroke_and_wait().expect("begun");
     let edited = project
         .store()
         .edit_tile(key, |edit| edit.set(1, 1, Vec3::new(0.0, 0.0, 0.01)));
@@ -5584,4 +6080,212 @@ fn a_copy_that_failed_says_so_in_the_title_and_the_chip_stays_quiet() {
     assert!(title.contains("no room"), "{title}");
     assert!(!owner.unsaved(), "nothing is lost, or unsaved");
     owner.close().expect("closed");
+}
+
+/// How many dabs [`dabs_facing_the_camera`] places.
+const FACING_DABS: usize = 12;
+
+/// The dabs of a stroke across the middle of `project`'s side facing the default camera.
+///
+/// Each is on the surface where a ray from the camera's eye finds it, and strong enough to move
+/// the surface by pixels in a 320 × 200 frame.
+fn dabs_facing_the_camera(project: &mut Project) -> Vec<stroke::Dab> {
+    let mut picker = Picker::load(project)
+        .expect("the index loads")
+        .expect("a display layer");
+    let eye = Camera::default().eye();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the default eye's few units: f32 holds them"
+    )]
+    let eye = Vec3::new(eye.x as f32, eye.y as f32, eye.z as f32);
+    let steps = (0_u8..).take(FACING_DABS);
+    let across = (0..).zip(steps.map(|step| f32::from(step) * 0.05 - 0.3));
+    let dabs = across.map(|(seq, x)| {
+        let ray = store::Ray::new(eye, Vec3::new(x, 0.0, 0.0) - eye).expect("a ray");
+        let hit = picker
+            .index_mut()
+            .raycast(project.store(), &ray)
+            .expect("cast")
+            .expect("the sphere is under the camera");
+        let at = eye + (Vec3::new(x, 0.0, 0.0) - eye) * hit.t;
+        stroke::Dab {
+            position: [at.x, at.y, at.z],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            radius: 0.25,
+            strength: 0.15,
+            hardness: 0.5,
+            seq,
+            ..stroke::Dab::default()
+        }
+    });
+    dabs.collect()
+}
+
+/// A crash with a stroke landing, in rows of `format`, none of it landed: how to open it.
+///
+/// A saved project in `dir` whose display layer is built, and a recovery file left on it as a
+/// crash leaves it, [`dabs_facing_the_camera`] journalled as a stroke's.
+fn left_landing(dir: &TestDir, format: u32) -> ProjectConfig {
+    let mut project = project(dir);
+    build_display(&mut project);
+    drop(
+        project
+            .save_as(&dir.path().join("landing.bcrf"))
+            .expect("saved"),
+    );
+    let dabs = dabs_facing_the_camera(&mut project);
+    project.set_dab_format(format);
+    project.begin_stroke_and_wait().expect("begun");
+    let rows: Vec<[u8; store::DAB_BYTES]> = dabs.iter().map(|dab| bytemuck::cast(*dab)).collect();
+    project.journal_placed(&rows).expect("journalled");
+    // A flush, durable, then a crash: nothing closes the project.
+    project
+        .tick(Instant::now() + store::FLUSH_INTERVAL * 2)
+        .expect("ticked");
+    crate::testing::settle(&mut project);
+    drop(project);
+    ProjectConfig {
+        store: StoreConfig::new(512 << 20, 1).with_display(Level::new(FINEST).expect("a level")),
+        recovery_dir: dir.path().join("recovery"),
+    }
+}
+
+/// The project the one recovery file `config` finds restores, told the brush's dab format as
+/// the app tells every project it opens.
+fn restore_left(config: &ProjectConfig) -> Project {
+    let found = store::find_recoveries(&config.recovery_dir).expect("listed");
+    let [candidate] = found.as_slice() else {
+        panic!("one recovery file: {found:?}");
+    };
+    let mut project = Project::restore(candidate, config.clone()).expect("restored");
+    project.set_dab_format(stroke::DAB_FORMAT);
+    project
+}
+
+/// The visibility buffer of the first frame of the project `config` restores, and its report.
+///
+/// Drawn on `gpu`, the stroke the restore found taken on first if `resuming`, as the app does it,
+/// and then dropped with the project; else left alone, and the project closed.
+fn first_frame_restored(
+    gpu: &Arc<Gpu>,
+    config: &ProjectConfig,
+    resuming: bool,
+) -> (Vec<u32>, BrushReport) {
+    let mut project = restore_left(config);
+    if !resuming {
+        drop(project.take_open_stroke());
+    }
+    let picker = Picker::load(&mut project)
+        .expect("the index loads")
+        .expect("a display layer");
+    let brush = Sculpting::new(&mut project);
+    let residency = GpuResidency::new(Arc::clone(gpu), project.store()).expect("residency");
+    let mut owner =
+        Owner::new(project, brush, residency, setup(None), Instant::now()).with_picker(picker);
+    owner.resume_stroke();
+    let mut screen = Screen::new(gpu);
+    let ids = draw_when_wanted(gpu, &mut owner, &mut screen);
+    let report = owner.brush.last();
+    if resuming {
+        owner.discard().expect("discarded");
+    } else {
+        owner.close().expect("closed");
+    }
+    (ids, report)
+}
+
+#[test]
+fn the_first_frame_after_a_restore_draws_the_whole_stroke() {
+    let dir = TestDir::new();
+    let gpu = software_gpu();
+    let config = left_landing(&dir, stroke::DAB_FORMAT);
+    let found = store::find_recoveries(&config.recovery_dir).expect("listed");
+    let left = found.first().expect("the file").path.clone();
+    let copy = dir.path().join("left.bcrf-recovery");
+    std::fs::copy(&left, &copy).expect("copied");
+    let (alone, _) = first_frame_restored(&gpu, &config, false);
+    // Nothing landed there, so closing it dropped the file: the same again for the next.
+    std::fs::copy(&copy, &left).expect("put back");
+    let (resumed, report) = first_frame_restored(&gpu, &config, true);
+    assert_eq!(
+        report.dabs_shown, FACING_DABS,
+        "every dab not landed is in the first frame: {report:?}"
+    );
+    let changed = alone.iter().zip(&resumed).filter(|(a, b)| a != b).count();
+    assert!(changed > 0, "the first frame draws the stroke's surface");
+}
+
+#[test]
+fn an_unusable_journal_says_the_last_stroke_couldn_t_be_finished() {
+    let dir = TestDir::new();
+    // Rows of no format: a restore can't read them.
+    let config = left_landing(&dir, 0);
+    let mut project = restore_left(&config);
+    let picker = Picker::load(&mut project)
+        .expect("the index loads")
+        .expect("a display layer");
+    let brush = Sculpting::new(&mut project);
+    let mut owner =
+        Owner::new(project, brush, NoUploads, big_setup(), Instant::now()).with_picker(picker);
+    owner.resume_stroke();
+    assert!(!owner.brush.under_way(), "nothing to take on");
+    let note = OpenNote::Restored {
+        path: "recovery.bcrf".into(),
+        when: std::time::SystemTime::now(),
+    };
+    owner.note(&note, Instant::now());
+    let bar = owner.dialogs.bar().expect("the note");
+    assert_eq!(bar.title(), "Your unsaved work is back");
+    let lines: Vec<&str> = bar.details().iter().map(String::as_str).collect();
+    let [when, last] = lines.as_slice() else {
+        panic!("the time, and a line under it: {lines:?}");
+    };
+    assert!(when.starts_with("From "), "{when}");
+    assert_eq!(
+        *last,
+        "Your last stroke couldn't be finished; the rest of your work is back."
+    );
+    owner.close().expect("closed");
+}
+
+#[test]
+fn use_last_save_goes_while_a_restored_stroke_lands() {
+    let dir = TestDir::new();
+    let config = left_landing(&dir, stroke::DAB_FORMAT);
+    let mut project = restore_left(&config);
+    let picker = Picker::load(&mut project)
+        .expect("the index loads")
+        .expect("a display layer");
+    // A dab a step: the restored stroke is still landing when the user answers the note.
+    let brush = Sculpting::new(&mut project).with_cost(crate::sculpting::DabCost::one_at_a_time());
+    let mut owner =
+        Owner::new(project, brush, NoUploads, big_setup(), Instant::now()).with_picker(picker);
+    owner.resume_stroke();
+    let note = OpenNote::Restored {
+        path: "recovery.bcrf".into(),
+        when: std::time::SystemTime::now(),
+    };
+    owner.note(&note, seen_now());
+    assert_eq!(run(&mut owner, 1), 1);
+    assert!(owner.landing() > 0, "still landing");
+    owner.act(Action::UseLastSave, Instant::now());
+    let kept = owner.project.recovery_path().map(PathBuf::from);
+    let kept = kept.expect("a recovery file");
+    let asked = WindowRequest::Reopen(Reopen::LastSave { kept });
+    assert_eq!(
+        owner.take_request(),
+        Some(asked),
+        "the restored stroke is in the recovery file, which reopening it brings back"
+    );
+    drop(owner.close_for_reopen().expect("closed"));
+    // Kept with the stroke still to land: opening it again takes it on again.
+    let mut again = restore_left(&config);
+    let found = again.take_open_stroke();
+    assert!(
+        matches!(&found, Some(Ok(stroke)) if !stroke.dabs().is_empty()),
+        "{found:?}"
+    );
+    again.close(true).expect("closed");
 }

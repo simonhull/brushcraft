@@ -22,6 +22,7 @@ pub mod fuzzing;
 mod hash;
 mod index;
 mod jobs;
+mod journal;
 mod kept;
 mod meta;
 mod op;
@@ -53,12 +54,13 @@ pub use index::{
     TileBounds, TriangleHit, WaveBounds,
 };
 pub use jobs::JobsReport;
+pub use journal::{DAB_BYTES, DabBatch, JournalError, MAX_JOURNAL_DABS, PenDown};
 pub use meta::{Meta, ProjectId, Role, SavePoint};
 pub use op::{MAX_SEQ, OpId, RESERVED_SITE};
 pub use project::{
-    CandidateStatus, KeptRecovery, Project, ProjectConfig, ProjectError, Protection,
-    ROLL_OVER_RETRY, RecoveryCandidate, SaveAhead, SaveOutcome, default_recovery_dir,
-    find_recoveries,
+    CandidateStatus, JournalUnusable, KeptRecovery, NotResumed, OpenStroke, Project, ProjectConfig,
+    ProjectError, Protection, ROLL_OVER_RETRY, RecoveryCandidate, SaveAhead, SaveOutcome,
+    default_recovery_dir, find_recoveries,
 };
 pub use queued::EvaluatedTile;
 pub use recovery::{FLUSH_INTERVAL, RecoveryError, RecoveryWriter};
@@ -68,8 +70,8 @@ pub use stroke_record::{
     StrokeRecord, StrokeRecordError,
 };
 pub use tiles::{
-    CacheError, DisplayPreview, Evaluation, Invariant, MadePenDown, ParentSlots, PenDownMaker,
-    PenDownShape, PenDownTaker, PinGuard, Predictor, StoreConfig, StoreId, TakenShape, TileEdit,
-    TileStore,
+    CacheError, DisplayPreview, Evaluation, Invariant, JournalCountError, MadePenDown, ParentSlots,
+    PenDownMaker, PenDownShape, PenDownTaker, PinGuard, Predictor, StoreConfig, StoreId,
+    TakenShape, TileEdit, TileStore,
 };
 pub use workers::{ParseWorkersError, StartWorkersError, Workers};
